@@ -692,19 +692,11 @@ class YRPGoodsReceivedNote(Document):
 			row.pending_quantity = target.pending_quantity
 
 		# Per-Process excess allowance on the source Work Order: receipt is allowed
-		# up to receivable.qty × (1 + pct/100) per line. Stored on Process, not the
-		# WO header — multiple WOs sharing a process inherit the same rule.
+		# up to delivered (or ordered when nothing matches) × (1 + pct/100) per line.
 		excess_pct = _wo_excess_percentage(self.against_id)
 		for receivable_name, total_qty in totals_by_receivable.items():
 			target = receivable_by_name[receivable_name]
-			ordered = flt(target.qty)
-			allowance = _remaining_receivable_allowance(ordered, target.pending_quantity, excess_pct)
-			if total_qty > allowance + 0.0001:
-				frappe.throw(
-					_(
-						"Received qty {0} exceeds allowance {1} for {2} (ordered {3}, excess allowance {4}%)."
-					).format(flt(total_qty), flt(allowance), target.item_variant, ordered, flt(excess_pct))
-				)
+			allowance = validate_receivable_allowance(target, wo.deliverables, total_qty, excess_pct)
 			for row in self.items:
 				if _find_matching_receivable([target], row):
 					row.max_receivable_quantity = max(flt(allowance), 0)
@@ -748,14 +740,8 @@ class YRPGoodsReceivedNote(Document):
 
 		for (name, receivable_name), total_qty in totals_by_receivable.items():
 			target = receivable_by_name[(name, receivable_name)]
-			ordered = flt(target.qty)
-			allowance = _remaining_receivable_allowance(ordered, target.pending_quantity, excess_pct)
-			if total_qty > allowance + 0.0001:
-				frappe.throw(
-					_(
-						"Received qty {0} exceeds allowance {1} for {2} (ordered {3}, excess allowance {4}%)."
-					).format(flt(total_qty), flt(allowance), target.item_variant, ordered, flt(excess_pct))
-				)
+			deliverables = corr_cache[name].deliverables
+			allowance = validate_receivable_allowance(target, deliverables, total_qty, excess_pct)
 			for row in self.get("correction_items") or []:
 				if row.work_order_correction == name and _find_matching_receivable([target], row):
 					row.max_receivable_quantity = max(flt(allowance), 0)
@@ -1419,10 +1405,50 @@ def _wo_excess_percentage(work_order_name):
 	return flt(frappe.get_cached_value("YRP Process", process, "wo_excess_allowed_percentage"))
 
 
-def _remaining_receivable_allowance(ordered_qty, pending_quantity, excess_pct):
+def _remaining_receivable_allowance(ordered_qty, pending_quantity, excess_pct, delivered_qty=None):
 	ordered_qty = flt(ordered_qty)
+	base_qty = ordered_qty if delivered_qty is None else flt(delivered_qty)
 	received_so_far = ordered_qty - flt(pending_quantity)
-	return ordered_qty * (1 + flt(excess_pct) / 100) - received_so_far
+	return base_qty * (1 + flt(excess_pct) / 100) - received_so_far
+
+
+def get_delivered_quantity(deliverables, receivable):
+	"""Delivered qty of the deliverable matching the receivable; None when no single row matches."""
+	matches = [
+		row
+		for row in deliverables or []
+		if row.item_variant == receivable.get("item_variant")
+		and _normal_json(row.get("set_combination")) == _normal_json(receivable.get("set_combination"))
+	]
+	if len(matches) > 1:
+		position = (receivable.get("table_index"), receivable.get("row_index"))
+		matches = [row for row in matches if (row.get("table_index"), row.get("row_index")) == position]
+	if len(matches) != 1:
+		return None
+	return flt(matches[0].qty) - flt(matches[0].pending_quantity)
+
+
+def get_receivable_allowance(receivable, deliverables, excess_pct):
+	delivered = get_delivered_quantity(deliverables, receivable)
+	return _remaining_receivable_allowance(receivable.qty, receivable.pending_quantity, excess_pct, delivered)
+
+
+def validate_receivable_allowance(receivable, deliverables, total_qty, excess_pct):
+	"""Throw when total_qty exceeds the receivable's remaining allowance; return the allowance."""
+	delivered = get_delivered_quantity(deliverables, receivable)
+	allowance = _remaining_receivable_allowance(
+		receivable.qty, receivable.pending_quantity, excess_pct, delivered
+	)
+	if total_qty <= allowance + 0.0001:
+		return allowance
+	base_label = _("ordered {0}").format(flt(receivable.qty))
+	if delivered is not None:
+		base_label = _("delivered {0}").format(flt(delivered))
+	frappe.throw(
+		_("Received qty {0} exceeds allowance {1} for {2} ({3}, excess allowance {4}%).").format(
+			flt(total_qty), flt(allowance), receivable.item_variant, base_label, flt(excess_pct)
+		)
+	)
 
 
 def _find_matching_receivable(rows, source_row):
@@ -2052,10 +2078,7 @@ def _pending_receivable_rows(wo, existing_rows=None, delivery_challan=None):
 	rows = []
 	for row in wo.get("receivables") or []:
 		pending = flt(row.pending_quantity)
-		max_receivable = max(
-			flt(_remaining_receivable_allowance(row.qty, pending, excess_pct)),
-			0,
-		)
+		max_receivable = max(flt(get_receivable_allowance(row, wo.get("deliverables"), excess_pct)), 0)
 		base_row_index = row.row_index if row.row_index not in (None, "") else row.idx - 1
 		for received_type in received_types:
 			key = _receipt_split_key(row.name, row.item_variant, received_type)
@@ -2107,10 +2130,7 @@ def _pending_correction_receivable_rows(wo):
 			pending = flt(row.pending_quantity)
 			if pending <= 0:
 				continue
-			max_receivable = max(
-				flt(_remaining_receivable_allowance(row.qty, pending, excess_pct)),
-				0,
-			)
+			max_receivable = max(flt(get_receivable_allowance(row, corr.get("deliverables"), excess_pct)), 0)
 			rows.append(
 				{
 					"item_variant": row.item_variant,
