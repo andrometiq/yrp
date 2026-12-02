@@ -26,11 +26,10 @@ class TestPartnerPermissions(unittest.TestCase):
 		person = sales_person(self.customer)
 		self.allowed = frappe.get_doc({"doctype": "YRP Retailer", "retailer_name": "Test Allowed", "shop_name": "Test Shop", "sales_person": person.name, "customer": self.customer.name}).insert()
 		self.denied = frappe.get_doc({"doctype": "YRP Retailer", "retailer_name": "Test Unrelated", "shop_name": "Other Shop", "sales_person": person.name, "customer": self.customer.name}).insert()
-		self.contact = frappe.get_doc({
-			"doctype": "Contact", "first_name": "Test Scoped Contact", "user": self.user.name,
-			"email_ids": [{"email_id": self.user.email, "is_primary": 1}],
-			"links": [{"link_doctype": "YRP Retailer", "link_name": self.allowed.name}],
-		}).insert()
+		# User insert creates the user's own Contact; a second Contact with the same email is refused.
+		self.contact = frappe.get_doc("Contact", {"user": self.user.name})
+		self.contact.append("links", {"link_doctype": "YRP Retailer", "link_name": self.allowed.name})
+		self.contact.save()
 		set_member(self.user.name, "YRP Retailer", self.allowed.name)
 
 	def test_self_scoped_doctypes(self):
