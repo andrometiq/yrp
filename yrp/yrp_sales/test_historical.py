@@ -86,6 +86,7 @@ class TestHistoricalBoundaries(unittest.TestCase):
 				"initiate_packing": (),
 				"complete_packing": ("Test Local Packer",),
 				"cancel_with_reason": ("Test reason",),
+				"cancel_keeping_invoices": ("Test reason",),
 				"cancel_packing_slips": (),
 				"deliver": (),
 				"mark_delivered": (),

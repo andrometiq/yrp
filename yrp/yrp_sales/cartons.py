@@ -124,8 +124,8 @@ def validate_cartons(delivery_note, cartons):
 		)
 
 
-def cancel_packing_slips(delivery_note):
-	"""Cancel submitted and delete draft Packing Slips; delivered ones cannot change."""
+def cancel_packing_slips(delivery_note, include_delivered=False):
+	"""Cancel submitted and delete draft Packing Slips; delivered ones change only with `include_delivered`."""
 	reject_historical(delivery_note, "YRP Delivery Note")
 	slips = frappe.get_all(
 		PACKING_SLIP,
@@ -134,10 +134,14 @@ def cancel_packing_slips(delivery_note):
 		order_by="name",
 	)
 	delivered = [slip.name for slip in slips if slip.delivered_at]
-	require(not delivered, _("Delivered Packing Slips {0} cannot be changed.").format(", ".join(delivered)))
+	require(
+		include_delivered or not delivered,
+		_("Delivered Packing Slips {0} cannot be changed.").format(", ".join(delivered)),
+	)
 	for row in slips:
 		slip = frappe.get_doc(PACKING_SLIP, row.name)
 		slip.flags.ignore_permissions = True
+		slip.flags.cancel_delivered = include_delivered
 		if slip.docstatus == 1:
 			slip.cancel()
 		else:
