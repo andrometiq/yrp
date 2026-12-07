@@ -2466,7 +2466,8 @@ def _carry_saved_secondary_quantities(rows, saved_rows):
 	for row in saved_rows or []:
 		totals = saved.setdefault(key(row), {})
 		for entry in read_secondary_quantities(row):
-			totals[entry["uom"]] = totals.get(entry["uom"], 0) + flt(entry["qty"])
+			if flt(entry["qty"]):
+				totals[entry["uom"]] = totals.get(entry["uom"], 0) + flt(entry["qty"])
 	for row in rows:
 		if totals := saved.get(key(row)):
 			set_secondary_quantities(row, [{"uom": uom, "qty": qty} for uom, qty in totals.items()])
