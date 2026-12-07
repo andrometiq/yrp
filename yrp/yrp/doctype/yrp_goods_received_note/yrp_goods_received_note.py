@@ -692,19 +692,11 @@ class YRPGoodsReceivedNote(Document):
 			row.pending_quantity = target.pending_quantity
 
 		# Per-Process excess allowance on the source Work Order: receipt is allowed
-		# up to receivable.qty × (1 + pct/100) per line. Stored on Process, not the
-		# WO header — multiple WOs sharing a process inherit the same rule.
+		# up to delivered (or ordered when nothing matches) × (1 + pct/100) per line.
 		excess_pct = _wo_excess_percentage(self.against_id)
 		for receivable_name, total_qty in totals_by_receivable.items():
 			target = receivable_by_name[receivable_name]
-			ordered = flt(target.qty)
-			allowance = _remaining_receivable_allowance(ordered, target.pending_quantity, excess_pct)
-			if total_qty > allowance + 0.0001:
-				frappe.throw(
-					_(
-						"Received qty {0} exceeds allowance {1} for {2} (ordered {3}, excess allowance {4}%)."
-					).format(flt(total_qty), flt(allowance), target.item_variant, ordered, flt(excess_pct))
-				)
+			allowance = validate_receivable_allowance(target, wo.deliverables, total_qty, excess_pct)
 			for row in self.items:
 				if _find_matching_receivable([target], row):
 					row.max_receivable_quantity = max(flt(allowance), 0)
@@ -748,14 +740,8 @@ class YRPGoodsReceivedNote(Document):
 
 		for (name, receivable_name), total_qty in totals_by_receivable.items():
 			target = receivable_by_name[(name, receivable_name)]
-			ordered = flt(target.qty)
-			allowance = _remaining_receivable_allowance(ordered, target.pending_quantity, excess_pct)
-			if total_qty > allowance + 0.0001:
-				frappe.throw(
-					_(
-						"Received qty {0} exceeds allowance {1} for {2} (ordered {3}, excess allowance {4}%)."
-					).format(flt(total_qty), flt(allowance), target.item_variant, ordered, flt(excess_pct))
-				)
+			deliverables = corr_cache[name].deliverables
+			allowance = validate_receivable_allowance(target, deliverables, total_qty, excess_pct)
 			for row in self.get("correction_items") or []:
 				if row.work_order_correction == name and _find_matching_receivable([target], row):
 					row.max_receivable_quantity = max(flt(allowance), 0)
@@ -1419,10 +1405,50 @@ def _wo_excess_percentage(work_order_name):
 	return flt(frappe.get_cached_value("YRP Process", process, "wo_excess_allowed_percentage"))
 
 
-def _remaining_receivable_allowance(ordered_qty, pending_quantity, excess_pct):
+def _remaining_receivable_allowance(ordered_qty, pending_quantity, excess_pct, delivered_qty=None):
 	ordered_qty = flt(ordered_qty)
+	base_qty = ordered_qty if delivered_qty is None else flt(delivered_qty)
 	received_so_far = ordered_qty - flt(pending_quantity)
-	return ordered_qty * (1 + flt(excess_pct) / 100) - received_so_far
+	return base_qty * (1 + flt(excess_pct) / 100) - received_so_far
+
+
+def get_delivered_quantity(deliverables, receivable):
+	"""Delivered qty of the deliverable matching the receivable; None when no single row matches."""
+	matches = [
+		row
+		for row in deliverables or []
+		if row.item_variant == receivable.get("item_variant")
+		and _normal_json(row.get("set_combination")) == _normal_json(receivable.get("set_combination"))
+	]
+	if len(matches) > 1:
+		position = (receivable.get("table_index"), receivable.get("row_index"))
+		matches = [row for row in matches if (row.get("table_index"), row.get("row_index")) == position]
+	if len(matches) != 1:
+		return None
+	return flt(matches[0].qty) - flt(matches[0].pending_quantity)
+
+
+def get_receivable_allowance(receivable, deliverables, excess_pct):
+	delivered = get_delivered_quantity(deliverables, receivable)
+	return _remaining_receivable_allowance(receivable.qty, receivable.pending_quantity, excess_pct, delivered)
+
+
+def validate_receivable_allowance(receivable, deliverables, total_qty, excess_pct):
+	"""Throw when total_qty exceeds the receivable's remaining allowance; return the allowance."""
+	delivered = get_delivered_quantity(deliverables, receivable)
+	allowance = _remaining_receivable_allowance(
+		receivable.qty, receivable.pending_quantity, excess_pct, delivered
+	)
+	if total_qty <= allowance + 0.0001:
+		return allowance
+	base_label = _("ordered {0}").format(flt(receivable.qty))
+	if delivered is not None:
+		base_label = _("delivered {0}").format(flt(delivered))
+	frappe.throw(
+		_("Received qty {0} exceeds allowance {1} for {2} ({3}, excess allowance {4}%).").format(
+			flt(total_qty), flt(allowance), receivable.item_variant, base_label, flt(excess_pct)
+		)
+	)
 
 
 def _find_matching_receivable(rows, source_row):
@@ -2050,19 +2076,16 @@ def _pending_receivable_rows(wo, existing_rows=None, delivery_challan=None):
 def _pending_work_order_receivable_rows(wo, existing_rows=None):
 
 	received_types, default_received_type = _get_received_type_options(existing_rows)
-	existing_quantities, existing_comments = (
+	existing_quantities, existing_comments, existing_secondary = (
 		_existing_receipts(wo, existing_rows, default_received_type)
 		if existing_rows is not None
-		else ({}, {})
+		else ({}, {}, {})
 	)
 	excess_pct = _wo_excess_percentage(wo.name)
 	rows = []
 	for row in wo.get("receivables") or []:
 		pending = flt(row.pending_quantity)
-		max_receivable = max(
-			flt(_remaining_receivable_allowance(row.qty, pending, excess_pct)),
-			0,
-		)
+		max_receivable = max(flt(get_receivable_allowance(row, wo.get("deliverables"), excess_pct)), 0)
 		base_row_index = row.row_index if row.row_index not in (None, "") else row.idx - 1
 		for received_type in received_types:
 			key = _receipt_split_key(row.name, row.item_variant, received_type)
@@ -2089,6 +2112,7 @@ def _pending_work_order_receivable_rows(wo, existing_rows=None):
 				"set_combination": row.set_combination,
 				"rate": row.cost,
 				"comments": existing_comments.get(key, ""),
+				**existing_secondary.get(key, {}),
 			}
 			if received_type:
 				out["received_type"] = received_type
@@ -2113,10 +2137,7 @@ def _pending_correction_receivable_rows(wo):
 			pending = flt(row.pending_quantity)
 			if pending <= 0:
 				continue
-			max_receivable = max(
-				flt(_remaining_receivable_allowance(row.qty, pending, excess_pct)),
-				0,
-			)
+			max_receivable = max(flt(get_receivable_allowance(row, corr.get("deliverables"), excess_pct)), 0)
 			rows.append(
 				{
 					"item_variant": row.item_variant,
@@ -2138,10 +2159,10 @@ def _pending_correction_receivable_rows(wo):
 
 def _pending_rework_receivable_rows(wo, delivery_challan, existing_rows=None):
 	received_types, default_received_type = _get_rework_output_received_type_options(existing_rows)
-	existing_quantities, existing_comments = (
+	existing_quantities, existing_comments, existing_secondary = (
 		_existing_rework_receipts(existing_rows, default_received_type)
 		if existing_rows is not None
-		else ({}, {})
+		else ({}, {}, {})
 	)
 	# Per-DC-item RT visibility: fresh GRN (existing_rows is None or empty)
 	# starts with only the default RT — user adds more via the editor "+" control.
@@ -2206,6 +2227,7 @@ def _pending_rework_receivable_rows(wo, delivery_challan, existing_rows=None):
 				"set_combination": dc_item.set_combination,
 				"rate": flt(dc_item.valuation_rate or dc_item.rate),
 				"comments": existing_comments.get(key, ""),
+				**existing_secondary.get(key, {}),
 			}
 			out["row_index"] = f"{base_row_index}::{received_type or ''}"
 			for fn, value in _delivery_challan_item_dimension_values(dc_item).items():
@@ -2451,9 +2473,10 @@ def _carry_saved_secondary_quantities(rows, saved_rows):
 
 
 def _existing_receipts(wo, existing_rows, default_received_type):
-	"""Saved quantity and first row comment per Work Order receivable split."""
+	"""Saved quantity, first row comment and secondary qty per Work Order receivable split."""
 	quantities = defaultdict(float)
 	comments = {}
+	secondary = {}
 	for row in existing_rows or []:
 		target = _find_matching_receivable(wo.receivables, row)
 		if not target:
@@ -2463,7 +2486,8 @@ def _existing_receipts(wo, existing_rows, default_received_type):
 		quantities[key] += flt(row.get("quantity"))
 		if row.get("comments") and not comments.get(key):
 			comments[key] = row.get("comments")
-	return quantities, comments
+		_add_existing_secondary_qty(secondary, key, row)
+	return quantities, comments, secondary
 
 
 def _receipt_split_key(receivable_name, item_variant, received_type):
@@ -2471,9 +2495,10 @@ def _receipt_split_key(receivable_name, item_variant, received_type):
 
 
 def _existing_rework_receipts(existing_rows, default_received_type):
-	"""Saved quantity and first row comment per rework receipt split."""
+	"""Saved quantity, first row comment and secondary qty per rework receipt split."""
 	quantities = defaultdict(float)
 	comments = {}
+	secondary = {}
 	for row in existing_rows or []:
 		received_type = row.get("received_type") or default_received_type
 		key = _rework_receipt_split_key(
@@ -2485,7 +2510,16 @@ def _existing_rework_receipts(existing_rows, default_received_type):
 		quantities[key] += flt(row.get("quantity"))
 		if row.get("comments") and not comments.get(key):
 			comments[key] = row.get("comments")
-	return quantities, comments
+		_add_existing_secondary_qty(secondary, key, row)
+	return quantities, comments, secondary
+
+
+def _add_existing_secondary_qty(secondary, key, row):
+	"""Carry an entered secondary qty and its UOM into the rebuilt draft row."""
+	if not flt(row.get("secondary_qty")):
+		return
+	saved = secondary.setdefault(key, {"secondary_qty": 0, "secondary_uom": row.get("secondary_uom")})
+	saved["secondary_qty"] += flt(row.get("secondary_qty"))
 
 
 def _rework_receipt_split_key(receivable_name, delivery_challan_item, item_variant, received_type):

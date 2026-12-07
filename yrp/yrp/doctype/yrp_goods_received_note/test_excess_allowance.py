@@ -7,6 +7,8 @@ WO side: Process.wo_excess_allowed_percentage controls the max qty receivable
 on GRN against Work Order (per receivable line), using the source WO's process.
 """
 
+from unittest.mock import Mock, patch
+
 import frappe
 from frappe.tests.utils import FrappeTestCase
 from frappe.utils import flt
@@ -22,6 +24,8 @@ from yrp.yrp.doctype.yrp_goods_received_note.test_purchase_order_grn import (
 	_warehouse,
 )
 from yrp.yrp.doctype.yrp_goods_received_note.yrp_goods_received_note import (
+	GoodsReceivedNote,
+	_pending_correction_receivable_rows,
 	get_purchase_order_defaults,
 	get_work_order_defaults,
 )
@@ -77,6 +81,21 @@ def _set_po_excess(item_variant, pct):
 def _set_wo_excess(process_name, pct):
 	frappe.db.set_value("YRP Process", process_name, "wo_excess_allowed_percentage", pct)
 	frappe.clear_cache(doctype="YRP Process")
+
+
+def _set_delivered(wo, delivered_qty):
+	deliverable = wo.deliverables[0]
+	deliverable.db_set("pending_quantity", flt(deliverable.qty) - delivered_qty, update_modified=False)
+
+
+def _wo_with_delivery(ordered_qty, delivered_qty, pct):
+	sender = _supplier(f"_T_Excess_WO_Sup_{frappe.generate_hash(length=6)}")
+	frappe.db.set_value("Supplier", sender, "is_company_location", 0)
+	receiver = _supplier(f"_T_Excess_WO_Loc_{frappe.generate_hash(length=6)}")
+	wo, from_wh, to_wh, iv, uom = _make_wo(sender, receiver, qty=ordered_qty)
+	_set_wo_excess(wo.process_name, pct)
+	_set_delivered(wo, delivered_qty)
+	return wo, from_wh, to_wh, iv, uom
 
 
 def _first_value_detail(defaults):
@@ -154,6 +173,7 @@ class TestGRNExcessAllowance(FrappeTestCase):
 		receiver = _supplier(f"_T_Excess_WO_Loc_{frappe.generate_hash(length=6)}")
 		wo, from_wh, to_wh, iv, uom = _make_wo(sender, receiver, qty=100)
 		_set_wo_excess(wo.process_name, 25)
+		_set_delivered(wo, 100)
 		grn = _wo_grn(wo, from_wh, to_wh, iv, uom, qty=125)
 		grn.submit()
 		self.assertEqual(grn.docstatus, 1)
@@ -164,6 +184,7 @@ class TestGRNExcessAllowance(FrappeTestCase):
 		receiver = _supplier(f"_T_Excess_WO_Loc_{frappe.generate_hash(length=6)}")
 		wo, from_wh, to_wh, iv, uom = _make_wo(sender, receiver, qty=100)
 		_set_wo_excess(wo.process_name, 25)
+		_set_delivered(wo, 100)
 		grn = _wo_grn(wo, from_wh, to_wh, iv, uom, qty=126)
 		with self.assertRaisesRegex(frappe.ValidationError, "exceeds allowance"):
 			grn.submit()
@@ -174,6 +195,7 @@ class TestGRNExcessAllowance(FrappeTestCase):
 		receiver = _supplier(f"_T_Excess_WO_Loc_{frappe.generate_hash(length=6)}")
 		wo, from_wh, to_wh, iv, uom = _make_wo(sender, receiver, qty=10)
 		_set_wo_excess(wo.process_name, 0)
+		_set_delivered(wo, 10)
 		grn = _wo_grn(wo, from_wh, to_wh, iv, uom, qty=11)
 		with self.assertRaisesRegex(frappe.ValidationError, "exceeds allowance"):
 			grn.submit()
@@ -216,6 +238,7 @@ class TestGRNExcessAllowance(FrappeTestCase):
 		receiver = _supplier(f"_T_Excess_WO_Loc_{frappe.generate_hash(length=6)}")
 		wo, from_wh, to_wh, iv, uom = _make_wo(sender, receiver, qty=100)
 		_set_wo_excess(wo.process_name, 25)
+		_set_delivered(wo, 100)
 		grn = _wo_grn(wo, from_wh, to_wh, iv, uom, qty=100)
 		grn.submit()
 
@@ -228,3 +251,68 @@ class TestGRNExcessAllowance(FrappeTestCase):
 		self.assertAlmostEqual(flt(row["max_receivable_quantity"]), 25, places=4)
 		self.assertAlmostEqual(flt(detail["qty"]), 0, places=4)
 		self.assertAlmostEqual(flt(detail["max_receivable_quantity"]), 25, places=4)
+
+	# ---------- WO side: delivered qty is the base ----------
+
+	def test_11_wo_delivered_above_ordered_is_the_base(self):
+		wo, from_wh, to_wh, iv, uom = _wo_with_delivery(206, 208, 0)
+		grn = _wo_grn(wo, from_wh, to_wh, iv, uom, qty=209)
+		with self.assertRaisesRegex(frappe.ValidationError, r"allowance 208\.0 .*delivered 208\.0"):
+			grn.submit()
+		grn = _wo_grn(wo, from_wh, to_wh, iv, uom, qty=208)
+		grn.submit()
+		self.assertEqual(grn.docstatus, 1)
+
+	def test_12_wo_delivered_below_ordered_caps_at_delivered(self):
+		wo, from_wh, to_wh, iv, uom = _wo_with_delivery(100, 80, 0)
+		grn = _wo_grn(wo, from_wh, to_wh, iv, uom, qty=81)
+		with self.assertRaisesRegex(frappe.ValidationError, "delivered 80"):
+			grn.submit()
+		grn = _wo_grn(wo, from_wh, to_wh, iv, uom, qty=80)
+		grn.submit()
+		self.assertEqual(grn.docstatus, 1)
+
+	def test_13_wo_without_matching_deliverable_uses_ordered(self):
+		wo, from_wh, to_wh, iv, uom = _wo_with_delivery(100, 0, 0)
+		wo.deliverables[0].db_set("item_variant", "_T_Other_Variant", update_modified=False)
+		grn = _wo_grn(wo, from_wh, to_wh, iv, uom, qty=101)
+		with self.assertRaisesRegex(frappe.ValidationError, "ordered 100"):
+			grn.submit()
+		grn = _wo_grn(wo, from_wh, to_wh, iv, uom, qty=100)
+		grn.submit()
+		self.assertEqual(grn.docstatus, 1)
+
+	def test_14_wo_defaults_max_uses_delivered(self):
+		wo, _from_wh, _to_wh, _iv, _uom = _wo_with_delivery(206, 208, 0)
+		defaults = get_work_order_defaults(wo.name)
+		self.assertAlmostEqual(flt(defaults["items"][0]["max_receivable_quantity"]), 208, places=4)
+		self.assertAlmostEqual(flt(_first_value_detail(defaults)["max_receivable_quantity"]), 208, places=4)
+
+	def test_15_correction_allowance_uses_correction_delivered(self):
+		receivable = frappe._dict(name="CORR-REC", item_variant="V", qty=50, pending_quantity=50)
+		deliverable = frappe._dict(item_variant="V", qty=50, pending_quantity=-2)
+		correction = frappe._dict(work_order="WO-1", receivables=[receivable], deliverables=[deliverable])
+		for quantity, passes in ((52, True), (53, False)):
+			with self.subTest(quantity=quantity):
+				row = frappe._dict(idx=1, item_variant="V", quantity=quantity, work_order_correction="CORR-1")
+				document = Mock(against_id="WO-1")
+				document.get.return_value = [row]
+				with patch.object(frappe, "get_doc", return_value=correction):
+					if passes:
+						GoodsReceivedNote.validate_against_correction_pending(document, 0)
+						self.assertEqual(row.max_receivable_quantity, 52)
+					else:
+						with self.assertRaisesRegex(frappe.ValidationError, "delivered 52"):
+							GoodsReceivedNote.validate_against_correction_pending(document, 0)
+
+	def test_16_correction_draft_rows_max_uses_correction_delivered(self):
+		receivable = frappe._dict(name="CORR-REC", item_variant="V", qty=50, pending_quantity=50, uom="Nos")
+		deliverable = frappe._dict(item_variant="V", qty=50, pending_quantity=-2)
+		correction = frappe._dict(receivables=[receivable], deliverables=[deliverable])
+		with (
+			patch.object(frappe, "get_all", return_value=["CORR-1"]),
+			patch.object(frappe, "get_doc", return_value=correction),
+			patch(f"{GoodsReceivedNote.__module__}._wo_excess_percentage", return_value=0),
+		):
+			rows = _pending_correction_receivable_rows(frappe._dict(name="WO-1"))
+		self.assertEqual(rows[0]["max_receivable_quantity"], 52)

@@ -113,6 +113,9 @@ def _make_parent_work_order(qty=10):
 	with _without_host_lot_process_validation():
 		wo.insert(ignore_permissions=True)
 		wo.submit()
+	# GRN allowance is based on delivered qty, so treat the deliverables as fully delivered.
+	for row in wo.deliverables:
+		row.db_set("pending_quantity", 0, update_modified=False)
 	return wo, supplier_wh, delivery_wh, item_variant, uom
 
 

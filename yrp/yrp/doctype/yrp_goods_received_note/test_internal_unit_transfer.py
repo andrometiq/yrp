@@ -180,6 +180,9 @@ def _make_wo(sender_supplier, receiver_location, qty=10):
 	with host_validator:
 		wo.insert(ignore_permissions=True)
 		wo.submit()
+	# GRN allowance is based on delivered qty, so treat the deliverables as fully delivered.
+	for row in wo.deliverables:
+		row.db_set("pending_quantity", 0, update_modified=False)
 	return wo, from_wh, to_wh, item_variant, uom
 
 

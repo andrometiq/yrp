@@ -63,7 +63,9 @@ class YRPPurchaseInvoice(Document):
 			override_pi_approve = _override_pi_approve()
 			if not override_pi_approve and not self.approved_by:
 				frappe.throw(_("Invoice is not approved."))
-			if not is_work_order_close_check_skipped():
+			if not (
+				is_work_order_close_check_skipped() or is_work_order_close_check_skipped(self.approved_by)
+			):
 				status = check_all_wo_closed(self.name)
 				if not status["all_closed"]:
 					frappe.throw(_("All Work Orders must be closed before submitting this invoice."))
@@ -742,9 +744,9 @@ def _override_pi_approve():
 	return bool(attribute_db.get_single_value("YRP Settings", "override_pi_approve"))
 
 
-def is_work_order_close_check_skipped():
+def is_work_order_close_check_skipped(user=None):
 	"""System Manager may approve and submit before the invoice's Work Orders are closed."""
-	return _override_pi_approve() or "System Manager" in frappe.get_roles()
+	return _override_pi_approve() or "System Manager" in frappe.get_roles(user)
 
 
 PurchaseInvoice = YRPPurchaseInvoice
