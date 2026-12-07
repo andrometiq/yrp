@@ -96,7 +96,10 @@ class YRPPackingSlip(Document):
 
 	def before_cancel(self):
 		reject_historical(self)
-		require(not self.delivered_at, _("Delivered Packing Slip {0} cannot be cancelled.").format(self.name))
+		require(
+			not self.delivered_at or self.flags.cancel_delivered,
+			_("Delivered Packing Slip {0} cannot be cancelled.").format(self.name),
+		)
 
 	def on_cancel(self):
 		reject_historical(self)

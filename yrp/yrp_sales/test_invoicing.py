@@ -343,6 +343,92 @@ class TestDeliveryNoteInvoicing(DeliveryNoteFixtures):
 		self.assertEqual(self.get_bin(), (4, 0))
 
 
+class TestCancelKeepingInvoices(DeliveryNoteFixtures):
+	def get_invoice_state(self, invoice):
+		return frappe.db.get_value("Sales Invoice", invoice.name,
+			["docstatus", "modified", "grand_total", "yrp_delivery_note", "yrp_stock_entries"])
+
+	def get_reservation_states(self, note):
+		return frappe.get_all("YRP Stock Reservation Entry", filters={"voucher_type": "YRP Delivery Note",
+			"voucher_no": note.name}, pluck="docstatus")
+
+	def test_invoiced_note_returns_stock_and_keeps_the_invoice(self):
+		note = self.make_note(6)
+		invoice = self.invoice(note)
+		before = self.get_invoice_state(invoice)
+		with self.assertRaisesRegex(frappe.ValidationError, "Cancel Sales Invoices"):
+			frappe.get_doc("YRP Delivery Note", note.name).cancel()
+		with self.assertRaisesRegex(frappe.ValidationError, "reason is required"):
+			frappe.get_doc("YRP Delivery Note", note.name).cancel_keeping_invoices(" ")
+		frappe.get_doc("YRP Delivery Note", note.name).cancel_keeping_invoices(" Wrong goods ")
+		note.reload()
+		self.assertEqual((note.docstatus, note.status, note.cancel_reason), (2, "Cancelled", "Wrong goods"))
+		self.assertEqual(self.get_bin(), (10, 0))
+		self.assertEqual(self.get_reservation_states(note), [2])
+		self.assertEqual(frappe.db.get_value("YRP Stock Entry", invoice.yrp_stock_entries, "docstatus"), 2)
+		self.assertEqual(self.get_invoice_state(invoice), before)
+
+	def test_delivered_note_cancels_delivered_cartons_and_reopens_the_order(self):
+		from yrp.yrp_sales.cartons import build_packing_slips
+		from yrp.yrp_sales.doctype.yrp_delivery_note.yrp_delivery_note import get_pending_rows
+
+		note = self.make_note(6)
+		self.invoice(note)
+		slips = build_packing_slips(note.name, [[{"dn_detail": note.items[0].name, "qty": qty}] for qty in (4, 2)])
+		frappe.get_doc("YRP Delivery Note", note.name).deliver()
+		order = note.items[0].sales_order
+		self.assertEqual(frappe.db.get_value("YRP Sales Order", order, "per_delivered"), 100)
+		self.assertFalse(get_pending_rows(self.customer, [order]))
+		frappe.get_doc("YRP Delivery Note", note.name).cancel_keeping_invoices("Returned by courier")
+		self.assertEqual({frappe.db.get_value("YRP Packing Slip", name, "docstatus") for name in slips}, {2})
+		self.assertEqual(frappe.db.get_value("YRP Sales Order Item", note.items[0].so_detail, "delivered_qty"), 0)
+		self.assertEqual(frappe.db.get_value("YRP Sales Order", order, "per_delivered"), 0)
+		self.assertEqual([row.pending for row in get_pending_rows(self.customer, [order])], [6])
+		self.assertEqual(self.get_bin(), (10, 0))
+		self.assertEqual(self.get_reservation_states(note), [2])
+
+	def test_later_invoice_cancel_does_no_stock_work(self):
+		note = self.make_note(6)
+		invoice = self.invoice(note)
+		frappe.get_doc("YRP Delivery Note", note.name).cancel_keeping_invoices("Wrong goods")
+		frappe.get_doc("Sales Invoice", invoice.name).cancel()
+		note.reload()
+		self.assertEqual((note.docstatus, note.status, note.per_billed), (2, "Cancelled", 100))
+		self.assertEqual(self.get_bin(), (10, 0))
+
+	def test_cancelled_note_cannot_be_invoiced_again(self):
+		note = self.make_note(6)
+		invoice = self.invoice(note, {note.items[0].name: 2})
+		frappe.get_doc("YRP Delivery Note", note.name).cancel_keeping_invoices("Wrong goods")
+		with self.assertRaisesRegex(frappe.ValidationError, "must be submitted"):
+			make_sales_invoice(note.name)
+		with self.assertRaises(frappe.CancelledLinkError):
+			frappe.copy_doc(invoice).insert()
+
+	def test_closed_stock_valuation_period_blocks_the_cancel(self):
+		note = self.make_note(6)
+		self.invoice(note)
+		with unittest.mock.patch(
+			"yrp.stock.stock_ledger.get_last_stock_valuation_closing_date",
+			return_value=getdate(nowdate()),
+		), self.assertRaisesRegex(frappe.ValidationError, "Stock valuation is closed through .* YRP Stock Entry"):
+			frappe.get_doc("YRP Delivery Note", note.name).cancel_keeping_invoices("Wrong goods")
+		self.assertEqual(frappe.db.get_value("YRP Delivery Note", note.name, "docstatus"), 1)
+
+	def test_draft_invoice_blocks_the_cancel(self):
+		note = self.make_note(6)
+		self.invoice(note, {note.items[0].name: 2})
+		draft = self.invoice(note, {note.items[0].name: 4}, submit=False)
+		with self.assertRaisesRegex(frappe.ValidationError, f"Delete or submit draft invoice {draft.name} first"):
+			frappe.get_doc("YRP Delivery Note", note.name).cancel_keeping_invoices("Wrong goods")
+		self.assertEqual(frappe.db.get_value("YRP Delivery Note", note.name, "docstatus"), 1)
+
+	def test_draft_note_is_refused(self):
+		note = self.make_note(6, submit=False)
+		with self.assertRaisesRegex(frappe.ValidationError, "must be submitted"):
+			frappe.get_doc("YRP Delivery Note", note.name).cancel_keeping_invoices("Wrong goods")
+
+
 class TestBillingUom(DeliveryNoteFixtures):
 	"""An invoice may bill a Delivery Note row in another UOM of its Item at the same rate per stock unit."""
 

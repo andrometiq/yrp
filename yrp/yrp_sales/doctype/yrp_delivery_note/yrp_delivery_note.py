@@ -12,9 +12,11 @@ from frappe.utils import cstr, flt, get_datetime, now_datetime
 
 from yrp.stock.dimensions import apply_dimension_defaults, get_dimension_fieldnames, get_mandatory_dimensions
 from yrp.stock.provider import handle
+from yrp.stock.stock_ledger import validate_stock_valuation_period
 from yrp.stock.utils import close_voucher_reservations, get_available_stock
 from yrp.yrp_retail.logic import require, validate_uom_quantity
 from yrp.yrp_retail.pricing import check_rate, get_free_items, get_zero_rate_items
+from yrp.yrp_sales import cartons
 from yrp.yrp_sales.doctype.yrp_sales_order.yrp_sales_order import (
 	get_allocated_qty,
 	get_conversion_factor,
@@ -31,6 +33,7 @@ from yrp.yrp_sales.invoicing import (
 
 RESERVATION = "YRP Stock Reservation Entry"
 PACKING_SLIP = "YRP Packing Slip"
+STOCK_ENTRY = "YRP Stock Entry"
 INACTIVE_RESERVATION_STATUSES = ["Delivered", "Closed", "Cancelled"]
 PACKING_INITIATED = "Packing Initiated"
 PACKING_COMPLETED = "Packing Completed"
@@ -206,6 +209,18 @@ class YRPDeliveryNote(Document):
 
 	def before_cancel(self):
 		reject_historical(self)
+		if not self.flags.keep_invoices:
+			self.validate_no_live_invoices()
+			require(not flt(self.per_delivered), _("A delivered Delivery Note cannot be cancelled."))
+		slips = frappe.get_all(
+			PACKING_SLIP, filters={"delivery_note": self.name, "docstatus": 1}, pluck="name", order_by="name"
+		)
+		require(
+			not slips,
+			_("Cancel Packing Slips {0} before cancelling this Delivery Note.").format(", ".join(slips)),
+		)
+
+	def validate_no_live_invoices(self):
 		invoices = frappe.get_all(
 			"Sales Invoice",
 			filters={"yrp_delivery_note": self.name, "docstatus": ["<", 2]},
@@ -216,20 +231,52 @@ class YRPDeliveryNote(Document):
 			not invoices,
 			_("Cancel Sales Invoices {0} before cancelling this Delivery Note.").format(", ".join(invoices)),
 		)
-		require(not flt(self.per_delivered), _("A delivered Delivery Note cannot be cancelled."))
-		slips = frappe.get_all(
-			PACKING_SLIP, filters={"delivery_note": self.name, "docstatus": 1}, pluck="name", order_by="name"
-		)
-		require(
-			not slips,
-			_("Cancel Packing Slips {0} before cancelling this Delivery Note.").format(", ".join(slips)),
-		)
 
 	def on_cancel(self):
 		reject_historical(self)
 		if not handle(self, "release"):
-			close_voucher_reservations(self.doctype, self.name)
+			if self.flags.keep_invoices:
+				self.release_issued_stock()
+			else:
+				close_voucher_reservations(self.doctype, self.name)
 		self.db_set("status", "Cancelled", update_modified=False)
+		if self.flags.keep_invoices:
+			for order in sorted({row.sales_order for row in self.items if row.sales_order}):
+				frappe.get_doc("YRP Sales Order", order).update_delivered_qty()
+
+	def release_issued_stock(self):
+		"""Return the stock issued for this note and cancel all its reservations, delivered ones included."""
+		for row in self.get_issue_entries():
+			entry = frappe.get_doc(STOCK_ENTRY, row.name)
+			entry.flags.ignore_permissions = True
+			entry.flags.cancel_from_delivery_note = True
+			entry.cancel()
+		for name in frappe.get_all(
+			RESERVATION,
+			filters={"voucher_type": self.doctype, "voucher_no": self.name, "docstatus": 1},
+			pluck="name",
+			order_by="creation",
+		):
+			cancel_reservation(name)
+
+	def get_issue_entries(self):
+		"""Submitted Stock Entries issued against this note, newest first."""
+		return frappe.get_all(
+			STOCK_ENTRY,
+			filters={"against": self.doctype, "against_id": self.name, "docstatus": 1},
+			fields=["name", "posting_date"],
+			order_by="creation desc, name desc",
+		)
+
+	def validate_issue_entries_period(self):
+		for entry in self.get_issue_entries():
+			validate_stock_valuation_period(entry.posting_date, STOCK_ENTRY, entry.name)
+
+	def validate_no_draft_invoices(self):
+		drafts = frappe.get_all(
+			"Sales Invoice", filters={"yrp_delivery_note": self.name, "docstatus": 0}, pluck="name", order_by="name"
+		)
+		require(not drafts, _("Delete or submit draft invoice {0} first.").format(", ".join(drafts)))
 
 	def on_trash(self):
 		reject_historical(self)
@@ -292,6 +339,26 @@ class YRPDeliveryNote(Document):
 		reject_historical(self)
 		require(cstr(reason).strip(), _("Cancellation reason is required."))
 		self.cancel_packing_slips()
+		self.cancel_reason = cstr(reason).strip()
+		self.flags.ignore_permissions = True
+		self.cancel()
+
+	def cancel_keeping_invoices(self, reason):
+		"""Cancel the note with all its Packing Slips, return its issued stock and leave its Sales Invoices unchanged.
+
+		Delivered notes and Packing Slips are cancelled too; callers check permissions."""
+		reject_historical(self)
+		require(cstr(reason).strip(), _("Cancellation reason is required."))
+		lock_sales_orders({row.sales_order for row in self.items})
+		header = lock_delivery_note(self.name)
+		require(header.docstatus == 1, _("Delivery Note {0} must be submitted.").format(self.name))
+		self.validate_no_draft_invoices()
+		self.validate_issue_entries_period()
+		cartons.cancel_packing_slips(self.name, include_delivered=True)
+		self.flags.keep_invoices = True
+		self.ignore_linked_doctypes = tuple(
+			dict.fromkeys((*(self.get("ignore_linked_doctypes") or ()), "Sales Invoice"))
+		)
 		self.cancel_reason = cstr(reason).strip()
 		self.flags.ignore_permissions = True
 		self.cancel()

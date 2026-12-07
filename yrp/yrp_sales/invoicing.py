@@ -327,7 +327,8 @@ def reverse_delivery_note_stock(doc, method=None):
 		return
 	doc.flags.yrp_stock_reversed = True
 	note = frappe.get_doc(DELIVERY_NOTE, doc.yrp_delivery_note, for_update=True)
-	if is_historical(note):
+	# A cancelled note already returned its stock and keeps its billing as it was.
+	if is_historical(note) or note.docstatus == 2:
 		return
 	require(
 		not flt(note.per_delivered),

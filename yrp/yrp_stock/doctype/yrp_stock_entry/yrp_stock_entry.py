@@ -174,7 +174,9 @@ class YRPStockEntry(Document):
 
 	def before_cancel(self):
 		self.validate_no_submitted_transit_receipt()
-		if self.against == "YRP Delivery Note" and not self.flags.cancel_from_sales_invoice:
+		if self.against == "YRP Delivery Note" and not (
+			self.flags.cancel_from_sales_invoice or self.flags.cancel_from_delivery_note
+		):
 			frappe.throw(_("Stock Entry {0} was issued by a Sales Invoice; cancel that invoice instead.").format(
 				self.name))
 		# Preserve an owning voucher's explicit backlink exemption.  Custom
