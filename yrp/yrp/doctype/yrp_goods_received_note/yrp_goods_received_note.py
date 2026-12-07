@@ -2040,7 +2040,14 @@ def _validate_defaults_source(source):
 
 def _pending_receivable_rows(wo, existing_rows=None, delivery_challan=None):
 	if delivery_challan and wo.get("is_rework"):
-		return _pending_rework_receivable_rows(wo, delivery_challan, existing_rows)
+		rows = _pending_rework_receivable_rows(wo, delivery_challan, existing_rows)
+	else:
+		rows = _pending_work_order_receivable_rows(wo, existing_rows)
+	_carry_saved_secondary_quantities(rows, existing_rows)
+	return rows
+
+
+def _pending_work_order_receivable_rows(wo, existing_rows=None):
 
 	received_types, default_received_type = _get_received_type_options(existing_rows)
 	existing_quantities, existing_comments = (
@@ -2291,7 +2298,14 @@ def _purchase_receipt_splits(source, existing_rows):
 
 	if not existing_rows:
 		return [source]
-	fieldnames = [*get_dimension_fieldnames(), "secondary_qty", "secondary_uom", "freight_amount", "comments"]
+	fieldnames = [
+		*get_dimension_fieldnames(),
+		"secondary_qty",
+		"secondary_uom",
+		"secondary_quantities",
+		"freight_amount",
+		"comments",
+	]
 	rows = []
 	for existing in existing_rows:
 		row = {**source, "quantity": flt(existing.get("quantity"))}
@@ -2314,6 +2328,7 @@ def _purchase_order_item_net_rate(row):
 
 def _existing_purchase_receipt_rows(po, existing_rows):
 	from yrp.stock.dimensions import get_dimension_fieldnames
+	from yrp.stock.secondary_uom import add_secondary_quantities
 
 	dimensions = get_dimension_fieldnames()
 	rows = defaultdict(dict)
@@ -2326,10 +2341,11 @@ def _existing_purchase_receipt_rows(po, existing_rows):
 			rows[target.name][key] = {
 				**(dict(row) if isinstance(row, dict) else row.as_dict()),
 				"quantity": 0,
-				"secondary_qty": 0,
 				"freight_amount": 0,
 			}
-		for fieldname in ("quantity", "secondary_qty", "freight_amount"):
+		else:
+			add_secondary_quantities(rows[target.name][key], row)
+		for fieldname in ("quantity", "freight_amount"):
 			rows[target.name][key][fieldname] += flt(row.get(fieldname))
 	return {name: list(splits.values()) for name, splits in rows.items()}
 
@@ -2417,6 +2433,23 @@ def _get_rework_output_received_type_options(existing_rows=None):
 	return received_types, default_received_type
 
 
+def _carry_saved_secondary_quantities(rows, saved_rows):
+	"""Put the draft's saved secondary qty back on the rebuilt Work Order receipt rows."""
+	from yrp.stock.secondary_uom import read_secondary_quantities, set_secondary_quantities
+
+	def key(row):
+		return (row.get("ref_docname"), row.get("item_variant"), row.get("received_type") or "")
+
+	saved = {}
+	for row in saved_rows or []:
+		totals = saved.setdefault(key(row), {})
+		for entry in read_secondary_quantities(row):
+			totals[entry["uom"]] = totals.get(entry["uom"], 0) + flt(entry["qty"])
+	for row in rows:
+		if totals := saved.get(key(row)):
+			set_secondary_quantities(row, [{"uom": uom, "qty": qty} for uom, qty in totals.items()])
+
+
 def _existing_receipts(wo, existing_rows, default_received_type):
 	"""Saved quantity and first row comment per Work Order receivable split."""
 	quantities = defaultdict(float)
@@ -2492,6 +2525,8 @@ def _rework_input_sle_base(doc, row, dc_item):
 
 @frappe.whitelist()
 def make_grn_completion(doc_name):
+	from yrp.stock.secondary_uom import scale_secondary_quantities, set_secondary_quantities
+
 	frappe.has_permission("YRP Stock Entry", "create", throw=True)
 	grn = frappe.get_doc("YRP Goods Received Note", doc_name)
 	if grn.docstatus != 1:
@@ -2543,6 +2578,8 @@ def make_grn_completion(doc_name):
 			"against_id_detail": item.name,
 			"remarks": item.comments,
 		}
+		if entries := scale_secondary_quantities(item, pending / (flt(item.quantity) or 1)):
+			set_secondary_quantities(row_data, entries)
 		for fn in dim_fields:
 			if item.meta.get_field(fn):
 				row_data[fn] = item.get(fn)

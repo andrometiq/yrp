@@ -1,3 +1,4 @@
+import json
 from contextlib import ExitStack
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ from yrp.stock.save_stock_items import (
 	_empty_value_fields,
 	_get_entry_fields,
 	_get_parent_items,
+	get_stage_secondary_rule,
 	group_items_for_ui,
 	ungroup_items_from_ui,
 )
@@ -425,8 +427,8 @@ class TestParentItemPrefill(UnitTestCase):
 		)
 
 
-def _group_rows(rows, parent_doctype, secondary_uom):
-	details = {**SHIRT_DETAILS, "secondary_uom": secondary_uom}
+def _group_rows(rows, parent_doctype, secondary_uom, secondary_uoms=None):
+	details = {**SHIRT_DETAILS, "secondary_uom": secondary_uom, "secondary_uoms": secondary_uoms}
 	with ExitStack() as stack:
 		for patcher in _patched_item_master():
 			stack.enter_context(patcher)
@@ -475,13 +477,13 @@ class TestSecondaryUomRule(UnitTestCase):
 		self.assertEqual(entry["values"]["S"]["secondary_uom"], "Roll")
 		self.assertEqual(entry["values"]["S"]["secondary_qty"], 2)
 
-	def test_stock_reconciliation_never_offers_secondary_qty(self):
+	def test_stock_reconciliation_offers_secondary_qty(self):
 		entry = _group_rows(
 			[_shirt_row(item_field="item", secondary_uom="Kg")], "YRP Stock Reconciliation", "Kg"
 		)
 
-		self.assertEqual(entry["secondary_uom"], "")
-		self.assertEqual(entry["values"]["S"].get("secondary_uom", ""), "")
+		self.assertEqual(entry["secondary_uom"], "Kg")
+		self.assertEqual(entry["values"]["S"]["secondary_uom"], "Kg")
 
 	def test_work_order_rows_offer_item_master_secondary_uom(self):
 		entry = _group_rows([_shirt_row(secondary_uom="")], "YRP Work Order Deliverables", "Kg")
@@ -505,6 +507,32 @@ class TestSecondaryUomRule(UnitTestCase):
 				[{**SHIRT_DETAILS, "items": [entry]}], "YRP Work Order Deliverables"
 			)
 		self.assertEqual(sorted(row["secondary_qty"] for row in saved), [2, 3])
+
+	def test_chosen_secondary_uom_round_trips_through_the_editor(self):
+		rule = {"uoms": ["Roll", "Bag"], "mandatory": ["Roll", "Bag"], "default": None, "primary": "Roll"}
+		row = _shirt_row(
+			secondary_uom="Bag", secondary_qty=4, secondary_quantities='[{"uom": "Bag", "qty": 4}]'
+		)
+		entry = _group_rows([row], "YRP Delivery Challan", "Roll", rule)
+
+		self.assertEqual(entry["secondary_uoms"], rule)
+		expected = [{"uom": "Bag", "qty": 4}]
+		self.assertEqual(entry["values"]["S"]["secondary_quantities"], expected)
+		with ExitStack() as stack:
+			for patcher in _patched_item_master():
+				stack.enter_context(patcher)
+			saved = ungroup_items_from_ui([{**SHIRT_DETAILS, "items": [entry]}], "YRP Delivery Challan")
+		self.assertEqual(json.loads(saved[0]["secondary_quantities"]), expected)
+
+	def test_staged_item_offers_its_stage_rule(self):
+		cut = {"uoms": ["Kg"], "mandatory": ["Kg"], "default": None, "primary": "Kg"}
+		details = {
+			**SHIRT_DETAILS,
+			"dependent_attribute": "Colour",
+			"dependent_attribute_details": {"attr_list": {"Red": {"secondary_uoms": cut}, "Blue": {}}},
+		}
+		self.assertEqual(get_stage_secondary_rule(details, {"Colour": "Red"}), cut)
+		self.assertIsNone(get_stage_secondary_rule(details, {"Colour": "Blue"}))
 
 
 class TestStockEntryRowRemarks(UnitTestCase):

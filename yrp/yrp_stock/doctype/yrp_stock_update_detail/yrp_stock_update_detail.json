@@ -8,6 +8,7 @@
   "uom",
   "secondary_qty",
   "secondary_uom",
+  "secondary_quantities",
   "available_stock",
   "update_diff_qty",
   "rate",
@@ -92,11 +93,17 @@
    "label": "Secondary UOM",
    "options": "UOM",
    "read_only": 1
+  },
+  {
+   "fieldname": "secondary_quantities",
+   "fieldtype": "JSON",
+   "hidden": 1,
+   "label": "Secondary Quantities"
   }
  ],
  "istable": 1,
  "links": [],
- "modified": "2026-04-08 00:00:00.000000",
+ "modified": "2026-12-03 13:00:00.000000",
  "modified_by": "Administrator",
  "module": "YRP Stock",
  "name": "YRP Stock Update Detail",

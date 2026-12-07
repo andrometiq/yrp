@@ -15,6 +15,11 @@ from frappe.utils import cstr
 from yrp import attribute_links as attribute_db
 from yrp.attribute_links import value as _attribute_value
 from yrp.attribute_values import get_mapping_document
+from yrp.stock.secondary_uom import (
+	get_item_secondary_uoms,
+	get_secondary_uom_stages,
+	validate_secondary_uom_rows,
+)
 from yrp.yrp.doctype.yrp_item_dependent_attribute_mapping.yrp_item_dependent_attribute_mapping import (
 	get_dependent_attribute_details,
 )
@@ -286,6 +291,17 @@ class YRPItemMixin:
 	def _validate_secondary_uom(self):
 		if self.stock_uom and frappe.get_cached_value("UOM", self.stock_uom, "secondary_only"):
 			frappe.throw(_("{0} can only be used as Secondary UOM").format(self.stock_uom))
+		self._adopt_legacy_secondary_uom()
+		validate_secondary_uom_rows(self.get("secondary_uoms"), get_secondary_uom_stages(self))
+
+	def _adopt_legacy_secondary_uom(self):
+		"""Writers of the retired single field land in the table as its Default row."""
+		legacy = self.get("secondary_unit_of_measure")
+		if not legacy:
+			return
+		if not self.get("secondary_uoms"):
+			self.append("secondary_uoms", {"uom": legacy, "is_default": 1})
+		self.secondary_unit_of_measure = None
 
 	def _validate_primary_attribute(self):
 		if not self.primary_attribute:
@@ -560,9 +576,11 @@ def _build_attribute_details(item, dependent_attr_mapping):
 		}
 		for row in parent.get("additional_parameters") or []
 	]
+	secondary = get_item_secondary_uoms(parent)
 	dependent_details = _get_dependent_details(parent, dependent_attr_mapping)
 	if dependent_details and dependent_details.get("attr_list"):
 		_enrich_stages_with_primary(parent, dependent_details)
+		secondary = _add_stage_secondary_uoms(parent, dependent_details)
 	return {
 		"item": parent.name,
 		"primary_attribute": parent.primary_attribute,
@@ -571,9 +589,20 @@ def _build_attribute_details(item, dependent_attr_mapping):
 		"attributes": attributes,
 		"primary_attribute_values": primary_values,
 		"default_uom": parent.stock_uom,
-		"secondary_uom": parent.secondary_unit_of_measure,
+		"secondary_uom": secondary.primary,
+		"secondary_uoms": secondary.as_dict(),
 		"additional_parameters": additional_parameters,
 	}
+
+
+def _add_stage_secondary_uoms(item, dependent_details):
+	"""Put each stage's secondary rule on its stage; return the first stage rule that has a UOM."""
+	rules = []
+	for stage, details in dependent_details["attr_list"].items():
+		rule = get_item_secondary_uoms(item, stage)
+		details["secondary_uoms"] = rule.as_dict()
+		rules.append(rule)
+	return next((rule for rule in rules if rule.uoms), get_item_secondary_uoms(item))
 
 
 def _get_dependent_details(item, mapping_name=None):
@@ -690,7 +719,6 @@ def _copy_template_fields(template, variant):
 		"sales_uom",
 		"weight_per_unit",
 		"weight_uom",
-		"secondary_unit_of_measure",
 		"gst_hsn_code",
 		"tax_code",
 		"is_exempt",
@@ -703,7 +731,7 @@ def _copy_template_fields(template, variant):
 	for fieldname in fieldnames:
 		if variant.meta.get_field(fieldname):
 			variant.set(fieldname, template.get(fieldname))
-	for table_field in ("uoms", "item_defaults", "taxes", "yrp_categories"):
+	for table_field in ("uoms", "item_defaults", "taxes", "yrp_categories", "secondary_uoms"):
 		if variant.meta.get_field(table_field):
 			variant.set(table_field, [])
 			for row in template.get(table_field) or []:
@@ -764,12 +792,25 @@ def _create_variant(template_doc, args, dependent_attr=None):
 	variant.variant_based_on = "Item Attribute"
 	variant.set("attributes", rows)
 	variant.dependent_attribute_value = get_dependent_attribute_value(rows, template_doc.dependent_attribute)
+	_set_variant_secondary_uoms(template_doc, variant)
 	variant.item_tuple_attribute = str(
 		tuple(sorted((row["attribute"], _attribute_value(row["attribute_value"])) for row in rows))
 	)
 	variant.item_code = _variant_code(template_doc, rows)
 	variant.item_name = variant.item_code
 	return variant
+
+
+def _set_variant_secondary_uoms(template, variant):
+	"""Variants carry no Dependent Attribute, so they keep only their own stage's rows, unstaged."""
+	if not template.get("dependent_attribute"):
+		return
+	stage = variant.dependent_attribute_value
+	rows = template.get("secondary_uoms") or []
+	own = [row for row in rows if stage and row.get("stage") == stage]
+	variant.set("secondary_uoms", [])
+	for row in own or [row for row in rows if not row.get("stage")]:
+		variant.append("secondary_uoms", {"uom": row.uom, "is_default": row.is_default, "is_mandatory": row.is_mandatory})
 
 
 def get_dependent_attribute_value(attributes, dependent_attribute):

@@ -1,4 +1,6 @@
 // Generic display-only aggregation for the base Desk stock editor.
+import { addSecondaryQuantities, setSecondaryEntries } from "./secondaryQuantities.mjs"
+
 const ADDITIVE_FIELDS = new Set([
 	"qty",
 	"pending_quantity",
@@ -8,6 +10,7 @@ const ADDITIVE_FIELDS = new Set([
 	"secondary_qty",
 	"cancelled_quantity",
 	"cancelled_qty",
+	"secondary_quantities",
 ])
 
 function clone(value) {
@@ -45,7 +48,10 @@ function displayIdentity(item, routeOnlyFields) {
 }
 
 function mergeAdditiveFields(target, source) {
+	const hasQuantities = "secondary_quantities" in (target || {}) || "secondary_quantities" in (source || {})
+	const secondaryQuantities = hasQuantities ? addSecondaryQuantities(target, source) : null
 	for (const fieldname of ADDITIVE_FIELDS) {
+		if (fieldname === "secondary_quantities") continue
 		if (
 			Object.prototype.hasOwnProperty.call(target || {}, fieldname)
 			|| Object.prototype.hasOwnProperty.call(source || {}, fieldname)
@@ -53,6 +59,7 @@ function mergeAdditiveFields(target, source) {
 			target[fieldname] = add(target[fieldname], source[fieldname])
 		}
 	}
+	if (secondaryQuantities) setSecondaryEntries(target, secondaryQuantities)
 }
 
 /**

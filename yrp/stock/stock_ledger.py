@@ -29,6 +29,7 @@ from yrp.stock.dimensions import (
 	get_dimension_fieldnames,
 	get_valuation_dimensions,
 )
+from yrp.stock.secondary_stock_ledger import cancel_secondary_entries, make_secondary_entries
 from yrp.stock.shortage import (
 	StockShortageReport,
 	get_dimension_text,
@@ -645,8 +646,12 @@ def make_sl_entries(
 		_validate_no_active_valuation_for_cancel(sl_entries)
 		_deactivate_production_links_for_cancel(cancelled_sles)
 		_set_voucher_cancelled(sl_entries[0])
+		cancel_secondary_entries(
+			sl_entries[0]["voucher_type"], sl_entries[0]["voucher_no"], allow_negative=allow_negative_stock
+		)
 
 	transfer_rates = {}
+	secondary_transfers = {}
 	transfer_sles = {}
 	transfer_quantities = {}
 	result_details = {}
@@ -751,6 +756,14 @@ def make_sl_entries(
 				sle["qty"] = flt(frappe.db.get_value("YRP Stock Ledger Entry", sle_doc.name, "qty"))
 				if transfer_role == "outgoing" and transfer_key:
 					transfer_quantities[transfer_key] = (document_qty, abs(sle["qty"]))
+
+		if not cancel:
+			paired = secondary_transfers.get(transfer_key) if transfer_role == "incoming" else None
+			secondary = make_secondary_entries(
+				sle_doc.name, paired=paired, allow_negative=allow_negative_stock
+			)
+			if transfer_role == "outgoing" and transfer_key and secondary:
+				secondary_transfers[transfer_key] = secondary
 
 		if not cancel and transfer_role == "outgoing" and transfer_key:
 			if queued_repost:

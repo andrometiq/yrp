@@ -14,6 +14,7 @@ from frappe.utils import cint, date_diff, flt, getdate
 from yrp.attribute_links import value as _attribute_value
 from yrp.stock.ageing import FIFOSlots, get_average_age
 from yrp.stock.dimensions import get_dimension_fieldnames, get_stock_dimensions
+from yrp.stock.secondary_stock_ledger import format_secondary_balance, get_secondary_balances
 
 SLEntry = dict[str, Any]
 
@@ -94,6 +95,7 @@ def execute(filters=None):
 
 	item_map = get_item_details(items, iwb_map, filters)
 	warehouse_map = get_warehouse_names(iwb_map)
+	secondary_balances = get_secondary_balances({key[0] for key in iwb_map}, filters.get("to_date"))
 
 	data = []
 	to_date = filters.get("to_date")
@@ -111,6 +113,7 @@ def execute(filters=None):
 		row["warehouse_name"] = warehouse_map.get(row["warehouse"], row["warehouse"])
 		row.update(item_map[item])
 		row.update(qty_dict)
+		row["secondary_qty"] = format_secondary_balance(item, secondary_balances.get(group_key) or {})
 		fifo_queue = item_wise_fifo_queue.get(group_key, {}).get("fifo_queue", [])
 
 		if filters.get("show_inward_date_split"):
@@ -216,6 +219,7 @@ def get_columns(filters, dims):
 				"width": 90,
 			},
 			{"label": _("Balance Qty"), "fieldname": "bal_qty", "fieldtype": "Float", "width": 100},
+			{"label": _("Secondary Qty"), "fieldname": "secondary_qty", "fieldtype": "Data", "width": 140},
 			{"label": _("Balance Value"), "fieldname": "bal_val", "fieldtype": "Currency", "width": 110},
 			{"label": _("Opening Qty"), "fieldname": "opening_qty", "fieldtype": "Float", "width": 100},
 			{"label": _("Opening Value"), "fieldname": "opening_val", "fieldtype": "Currency", "width": 110},

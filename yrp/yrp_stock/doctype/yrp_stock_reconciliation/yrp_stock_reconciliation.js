@@ -31,6 +31,15 @@ frappe.ui.form.on("YRP Stock Reconciliation", {
 		}
 		frm.itemEditor.update_status();
 
+		if (frm.doc.docstatus === 1) {
+			frm.add_custom_button(__("View Secondary Ledger"), () => {
+				frappe.set_route("List", "YRP Secondary Stock Ledger Entry", {
+					voucher_type: frm.doctype,
+					voucher_no: frm.doc.name,
+				});
+			});
+		}
+
 		// Register event listener (store reference for cleanup)
 		if (frappe.yrp.eventBus) {
 			frm._stock_updated_handler = () => frm.dirty();

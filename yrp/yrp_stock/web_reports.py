@@ -13,6 +13,7 @@ STATIC_COLUMNS = {
 	"warehouse_name": "Warehouse Name",
 	"stock_uom": "Stock UOM",
 	"bal_qty": "Balance Qty",
+	"secondary_qty": "Secondary Qty",
 	"bal_val": "Balance Value",
 	"opening_qty": "Opening Qty",
 	"opening_val": "Opening Value",
@@ -71,6 +72,14 @@ def get_reports() -> list[WebReport]:
 
 
 def stock_balance_dependency_doctypes(filters=None) -> list[str]:
-	doctypes = {"YRP Stock Ledger Entry", "Item", "Item Group", "Warehouse", "Supplier", "UOM"}
+	doctypes = {
+		"YRP Stock Ledger Entry",
+		"YRP Secondary Stock Ledger Entry",
+		"Item",
+		"Item Group",
+		"Warehouse",
+		"Supplier",
+		"UOM",
+	}
 	doctypes.update(dimension["dimension_doctype"] for dimension in get_stock_dimensions())
 	return sorted(doctypes)

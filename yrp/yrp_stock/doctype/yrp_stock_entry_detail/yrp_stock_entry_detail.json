@@ -16,6 +16,7 @@
   "stock_uom",
   "conversion_factor",
   "secondary_uom",
+  "secondary_quantities",
   "section_break_1",
   "rate",
   "allow_zero_valuation_rate",
@@ -60,11 +61,12 @@
   {"fieldname": "column_break_4", "fieldtype": "Column Break"},
   {"fieldname": "column_break_2", "fieldtype": "Column Break"},
   {"fieldname": "secondary_qty", "fieldtype": "Float", "label": "Secondary Qty"},
-  {"fieldname": "secondary_uom", "fieldtype": "Link", "label": "Secondary UOM", "options": "UOM", "read_only": 1}
+  {"fieldname": "secondary_uom", "fieldtype": "Link", "label": "Secondary UOM", "options": "UOM", "read_only": 1},
+  {"fieldname": "secondary_quantities", "fieldtype": "JSON", "hidden": 1, "label": "Secondary Quantities"}
  ],
  "istable": 1,
  "links": [],
- "modified": "2026-10-21 07:00:00.000000",
+ "modified": "2026-12-03 13:00:00.000000",
  "modified_by": "Administrator",
  "module": "YRP Stock",
  "name": "YRP Stock Entry Detail",

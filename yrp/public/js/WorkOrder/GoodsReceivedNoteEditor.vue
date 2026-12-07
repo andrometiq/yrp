@@ -67,12 +67,10 @@
                                    :value="qty(split.entry, col.key)"
                                    @input="onQtyInput(row, split, col.key, $event)">
                             <span v-else>{{ formatQty(qty(split.entry, col.key)) }}</span>
-							<div v-if="secondaryUom(split.entry, col.key)">
-								<input v-if="edit" v-model.number="valueDetail(split.entry, col.key).secondary_qty"
-									type="number" min="0" step="0.001" aria-label="Secondary quantity"
-									class="form-control form-control-sm grn-qty-input" @input="emit('itemupdated', true)">
-								<span v-else>{{ valueDetail(split.entry, col.key).secondary_qty }}</span>
-								<small>{{ secondaryUom(split.entry, col.key) }}</small>
+							<div v-if="secondaryUom(split.entry, col.key)" class="mt-1">
+								<SecondaryQtyInputs v-if="edit" :cell="valueDetail(split.entry, col.key)" :item-rule="split.entry.secondary_uoms"
+									:fallback-uom="secondaryUom(split.entry, col.key)" size="sm" @change="emit('itemupdated', true)" />
+								<small v-else>{{ secondaryQtyText(valueDetail(split.entry, col.key)) }}</small>
 							</div>
                         </td>
                         <td>{{ formatQty(splitTotal(split, row.columns)) }}</td>
@@ -123,6 +121,8 @@
 
 <script setup>
 import { computed, onMounted, ref } from 'vue';
+import SecondaryQtyInputs from '../Stock/components/SecondaryQtyInputs.vue';
+import { clearSecondaryQuantities, hasSecondaryQuantity, secondaryQtyText } from '../Stock/secondaryQuantities.mjs';
 import {
 	canEditLotForEntry,
 	unusedLotsForEntry,
@@ -201,7 +201,7 @@ function addLot(row, split) {
 	clone.dimensions[props.lotFieldname] = unusedLots(row, split)[0];
 	for (const value of Object.values(clone.values || {})) {
 		value.qty = 0;
-		value.secondary_qty = 0;
+		clearSecondaryQuantities(value);
 		value.freight_amount = 0;
 	}
 	group.items.push(clone);
@@ -256,7 +256,7 @@ function rowMeta(row) {
 // Offered where the server sent a Secondary UOM; read-only cells show it only when entered.
 function secondaryUom(entry, key) {
     const detail = valueDetail(entry, key);
-    if (!props.edit && !toNumber(detail.secondary_qty)) return '';
+    if (!props.edit && !hasSecondaryQuantity(detail)) return '';
     return detail.secondary_uom || entry.secondary_uom || '';
 }
 
@@ -365,7 +365,7 @@ function unusedRTs(row) {
 function canRemoveSplit(row, split) {
     // Only allow removing a split that has no qty entered, and keep at least one split per row.
     if (!row.splits || row.splits.length <= 1) return false;
-	if (props.lotFieldname && Object.values(split.entry.values || {}).some((value) => toNumber(value.secondary_qty))) return false;
+	if (props.lotFieldname && Object.values(split.entry.values || {}).some(hasSecondaryQuantity)) return false;
     return splitTotal(split, row.columns) === 0;
 }
 
@@ -384,7 +384,7 @@ function addSplit(row, rt) {
                 const src = (entry.values || {})[col.key] || {};
                 clone.values[col.key] = { ...src, qty: 0 };
 				if (props.lotFieldname) {
-					clone.values[col.key].secondary_qty = 0;
+					clearSecondaryQuantities(clone.values[col.key]);
 					clone.values[col.key].freight_amount = 0;
 				}
             }

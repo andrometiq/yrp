@@ -44,7 +44,12 @@
                                         <template v-for="a in table_qty_fields" :key="a.name">
                                         <span v-if="shows_table_field(a, j, attr)">
                                             <br>
-                                            <span v-if="a.inline_edit && edit" class="d-inline-flex align-items-center" style="gap: 0.35rem; min-width: 9rem;">
+                                            <span v-if="a.uom_field && a.inline_edit && edit" class="d-inline-flex align-items-start" style="gap: 0.35rem; min-width: 9rem;">
+                                                <span class="text-muted text-nowrap">{{ secondary_field_label(j.secondary_uoms, attr[a.uom_field] || j[a.uom_field]) }}:</span>
+                                                <SecondaryQtyInputs :cell="attr" :item-rule="j.secondary_uoms" :fallback-uom="attr[a.uom_field] || j[a.uom_field]" size="sm" @change="emit('itemupdated', true)" />
+                                            </span>
+                                            <span v-else-if="a.uom_field">{{ secondaryQtyText(attr) }}</span>
+                                            <span v-else-if="a.inline_edit && edit" class="d-inline-flex align-items-center" style="gap: 0.35rem; min-width: 9rem;">
                                                 <span class="text-muted text-nowrap">{{ a.label }}:</span>
                                                 <input
                                                     class="form-control form-control-sm"
@@ -87,7 +92,7 @@
                                 <th v-for="dim in visible_dimensions" :key="dim.fieldname">{{ dim.label }}</th>
                                 <th v-for="attr in i.attributes" :key="attr">{{ attr }}</th>
                                 <th>Quantity</th>
-                                <th v-for="a in table_qty_fields" :key="a.name">{{ a.label }}</th>
+                                <th v-for="a in table_qty_fields" :key="a.name">{{ a.uom_field ? secondaryQtyLabel(i.items.flatMap((j) => secondaryRule(j.secondary_uoms, j.values?.default?.[a.uom_field] || j[a.uom_field]).uoms)) : a.label }}</th>
                                 <th v-for="a in other_table_fields" :key="a.name">{{ a.label }}</th>
                                 <th v-if="show_row_actions"></th>
                             </tr></thead>
@@ -115,6 +120,12 @@
                                 </td>
                                 <td v-for="a in table_qty_fields" :key="a.name">
                                     <template v-if="!shows_table_field(a, j, j.values && j.values['default'])"></template>
+                                    <SecondaryQtyInputs
+                                        v-else-if="a.uom_field && a.inline_edit && edit && j.values && j.values['default']"
+                                        :cell="j.values['default']" :item-rule="j.secondary_uoms" :fallback-uom="j.values['default'][a.uom_field] || j[a.uom_field]" size="sm"
+                                        @change="emit('itemupdated', true)"
+                                    />
+                                    <span v-else-if="a.uom_field && j.values && j.values['default']">{{ secondaryQtyText(j.values['default']) }}</span>
                                     <input
                                         v-else-if="a.inline_edit && edit && j.values && j.values['default']"
                                         class="form-control form-control-sm"
@@ -174,8 +185,9 @@
                             <input class="form-control" :id="'qty_control_'+index" :ref="'qty_control_'+index" type="number" min="0" v-model.number="item.values[attr]['qty']">
                         </div>
                         <div v-for="field in editable_qty_fields" :key="field.name">
-                            <label class="small text-muted">{{ field.label }}<span v-if="field.uom_field"> · {{ cur_item[field.uom_field] }}</span></label>
-                            <input class="form-control"
+                            <label class="small text-muted">{{ field.uom_field ? secondary_field_label(form_secondary_rule, cur_item[field.uom_field]) : field.label }}</label>
+                            <SecondaryQtyInputs v-if="field.uom_field" :cell="item.values[attr]" :item-rule="form_secondary_rule" :fallback-uom="cur_item[field.uom_field]" />
+                            <input v-else class="form-control"
                                    type="number"
                                    :min="field.min ?? 0"
                                    step="0.001"
@@ -190,8 +202,9 @@
                         <input class="form-control" id="qty_control" ref="qty_control" type="number" min="0.000" step="0.001" v-model.number="item.values['default']['qty']" required>
                     </div>
                     <div v-for="field in editable_qty_fields" :key="field.name" class="col">
-                        <label class="small text-muted">{{ field.label }}<span v-if="field.uom_field"> · {{ cur_item[field.uom_field] }}</span></label>
-                        <input class="form-control"
+                        <label class="small text-muted">{{ field.uom_field ? secondary_field_label(form_secondary_rule, cur_item[field.uom_field]) : field.label }}</label>
+                        <SecondaryQtyInputs v-if="field.uom_field" :cell="item.values['default']" :item-rule="form_secondary_rule" :fallback-uom="cur_item[field.uom_field]" />
+                        <input v-else class="form-control"
                                type="number"
                                :min="field.min ?? 0"
                                step="0.001"
@@ -216,6 +229,8 @@
 <script setup>
 import { protectAttributeAutocomplete } from "../../utils/attributeAutocomplete.js";
 import { attributeDisplay } from "../attributeDisplay.mjs";
+import { secondaryQtyLabel, secondaryQtyText, secondaryRule, stageSecondaryRule } from "../secondaryQuantities.mjs";
+import SecondaryQtyInputs from "./SecondaryQtyInputs.vue";
 import { SelectionFooter, useRowSelection, vEnterSubmits, vEntryTable } from "../../utils/entryGrid.js";
 import { ref, onMounted, computed, nextTick } from 'vue';
 
@@ -446,13 +461,22 @@ function has_qty_field(field) {
     return props.qtyFields && props.qtyFields.includes(field);
 }
 
+function secondary_field_label(rule, fallback_uom) {
+    return secondaryQtyLabel(secondaryRule(rule, fallback_uom).uoms);
+}
+
+const form_secondary_rule = computed(() => {
+    const stage_attribute = cur_item.value.dependent_attribute;
+    return stageSecondaryRule(cur_item.value, stage_attribute ? item.value?.attributes?.[stage_attribute] : null);
+});
+
 const editable_qty_fields = computed(() => {
     const fields = [];
     if (!props.qtyFields || !props.tableFields) return fields;
     for (const tf of props.tableFields) {
         if (!tf.uses_primary_attribute || !props.qtyFields.includes(tf.name)) continue;
-        // A UOM-bound field (Secondary Qty) is offered only when the Item has that UOM.
-        if (tf.uom_field && !cur_item.value[tf.uom_field]) continue;
+        // A UOM-bound field (Secondary Qty) is offered only when the Item (or the chosen stage) has a secondary UOM.
+        if (tf.uom_field && !secondaryRule(form_secondary_rule.value, cur_item.value[tf.uom_field]).uoms.length) continue;
         fields.push(tf);
     }
     return fields;
@@ -582,6 +606,7 @@ function set_item_details(item_details, item1) {
             values: {},
             default_uom: item_details.default_uom,
             secondary_uom: item_details.secondary_uom || "",
+            secondary_uoms: item_details.secondary_uoms || null,
             additional_parameters: item_details.additional_parameters,
         };
         for (let i = 0; i < item_details.attributes.length; i++) {
@@ -933,6 +958,8 @@ async function add_item() {
     const dims = get_dimension_values_for_save();
     if (dims === null) return;
     item.value.dimensions = dims;
+    item.value.secondary_uoms = form_secondary_rule.value;
+    if (form_secondary_rule.value) item.value.secondary_uom = form_secondary_rule.value.primary || "";
 
     if (props.validateQty && !validate_item_values()) return;
     if (props.validate) {
@@ -1005,6 +1032,7 @@ function edit_item(index, index1) {
         primary_attribute_values: grp.primary_attribute_values,
         default_uom: row.default_uom,
         secondary_uom: row.secondary_uom || "",
+        secondary_uoms: row.secondary_uoms || null,
     };
 
     set_item_details(cur_item.value, row);
