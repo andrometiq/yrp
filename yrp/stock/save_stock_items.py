@@ -18,6 +18,7 @@ from frappe.utils import flt
 
 from yrp.attribute_links import value as _attribute_value
 from yrp.stock.dimensions import get_dimension_fieldnames, get_stock_dimensions
+from yrp.stock.secondary_uom import read_secondary_quantities
 
 # ---------------------------------------------------------------------------
 # Per-doctype field map
@@ -39,7 +40,7 @@ PARENT_CHILD_MAP = {
 		"child_doctype": "YRP Stock Entry Detail",
 		"item_field": "item",
 		"qty_field": "qty",
-		"value_fields": ["rate", "secondary_qty", "secondary_uom"],
+		"value_fields": ["rate", "secondary_qty", "secondary_uom", "secondary_quantities"],
 		"entry_fields": ["allow_zero_valuation_rate", "make_qty_zero", "remarks"],
 	},
 	"YRP Stock Update": {
@@ -48,17 +49,19 @@ PARENT_CHILD_MAP = {
 		"child_doctype": "YRP Stock Update Detail",
 		"item_field": "item_variant",
 		"qty_field": "update_diff_qty",
-		"value_fields": ["rate", "secondary_qty", "secondary_uom"],
+		"value_fields": ["rate", "secondary_qty", "secondary_uom", "secondary_quantities"],
 		"entry_fields": ["allow_zero_valuation_rate", "make_qty_zero"],
 	},
 	"YRP Stock Reconciliation": {
-		"allow_secondary_qty": False,
+		"allow_secondary_qty": True,
 		"child_table_field": "items",
 		"child_doctype": "YRP Stock Reconciliation Item",
 		"item_field": "item",
 		"qty_field": "qty",
-		"value_fields": ["rate", "secondary_qty", "secondary_uom"],
+		"value_fields": ["rate", "secondary_qty", "secondary_uom", "secondary_quantities"],
 		"entry_fields": ["allow_zero_valuation_rate", "make_qty_zero"],
+		# A counted zero is a real target; an uncounted size stays blank.
+		"blank_uncounted_cells": True,
 	},
 	"YRP Work Order Deliverables": {
 		"allow_secondary_qty": True,
@@ -72,6 +75,7 @@ PARENT_CHILD_MAP = {
 			"valuation_rate",
 			"secondary_qty",
 			"secondary_uom",
+			"secondary_quantities",
 		],
 		"entry_fields": [
 			"comments",
@@ -90,7 +94,14 @@ PARENT_CHILD_MAP = {
 		"child_doctype": "YRP Work Order Receivables",
 		"item_field": "item_variant",
 		"qty_field": "qty",
-		"value_fields": ["cost", "pending_quantity", "total_cost", "secondary_qty", "secondary_uom"],
+		"value_fields": [
+			"cost",
+			"pending_quantity",
+			"total_cost",
+			"secondary_qty",
+			"secondary_uom",
+			"secondary_quantities",
+		],
 		"entry_fields": [
 			"comments",
 			"process_cost",
@@ -116,6 +127,7 @@ PARENT_CHILD_MAP = {
 			"ref_docname",
 			"secondary_qty",
 			"secondary_uom",
+			"secondary_quantities",
 		],
 		"entry_fields": [
 			"stock_uom",
@@ -144,6 +156,7 @@ PARENT_CHILD_MAP = {
 			"delivery_challan_item",
 			"secondary_qty",
 			"secondary_uom",
+			"secondary_quantities",
 		],
 		"entry_fields": [
 			"stock_uom",
@@ -176,6 +189,7 @@ PARENT_CHILD_MAP = {
 			"total_amount",
 			"secondary_qty",
 			"secondary_uom",
+			"secondary_quantities",
 		],
 		"entry_fields": [
 			"stock_uom",
@@ -291,6 +305,15 @@ def get_offered_secondary_uom(config, row, item_secondary_uom):
 	return item_secondary_uom or ""
 
 
+def get_stage_secondary_rule(attr_details, variant_attributes):
+	"""The Item's secondary rule, or its stage's rule when the Item has a Dependent Attribute."""
+	dependent_attribute = attr_details.get("dependent_attribute")
+	if not dependent_attribute:
+		return attr_details.get("secondary_uoms")
+	stages = (attr_details.get("dependent_attribute_details") or {}).get("attr_list") or {}
+	return (stages.get(variant_attributes.get(dependent_attribute)) or {}).get("secondary_uoms")
+
+
 def get_shown_secondary_uom(source, offered_uom):
 	"""Keep the saved UOM of an entered secondary qty; otherwise show the offered one."""
 	if flt(source.get("secondary_qty")) and source.get("secondary_uom"):
@@ -302,8 +325,10 @@ def _set_cell_secondary_uom(cell, source, offered_uom):
 	shown_uom = get_shown_secondary_uom(source, offered_uom)
 	if shown_uom:
 		cell["secondary_uom"] = shown_uom
+		cell["secondary_quantities"] = read_secondary_quantities(source)
 	else:
 		cell.pop("secondary_uom", None)
+		cell.pop("secondary_quantities", None)
 
 
 # ====================================================================
@@ -570,8 +595,14 @@ def group_items_for_ui(child_rows, parent_doctype, *, config=None):
 				"default_uom": first.get("uom") or attr_details.get("default_uom") or "",
 			}
 			item_entry.update(_copy_supported_fields(first, entry_fields, child_doctype))
-			offered_uom = get_offered_secondary_uom(config, first, attr_details.get("secondary_uom"))
+			secondary_rule = get_stage_secondary_rule(attr_details, first_variant_attrs)
+			offered_uom = get_offered_secondary_uom(
+				config,
+				first,
+				secondary_rule.get("primary") if secondary_rule else attr_details.get("secondary_uom"),
+			)
 			item_entry["secondary_uom"] = get_shown_secondary_uom(first, offered_uom)
+			item_entry["secondary_uoms"] = secondary_rule if offered_uom else None
 			has_cell_secondary_uom = "secondary_uom" in value_fields
 
 			# Populate values
@@ -579,8 +610,9 @@ def group_items_for_ui(child_rows, parent_doctype, *, config=None):
 				primary = attr_details["primary_attribute"]
 				# Pad missing primary values with fieldtype-correct empties. Link/Data
 				# fields such as Secondary UOM must stay blank, never the numeric 0.
+				padded_qty = None if config.get("blank_uncounted_cells") else 0
 				for pv in attr_details["primary_attribute_values"]:
-					item_entry["values"][pv] = {"qty": 0, **empty_value_fields}
+					item_entry["values"][pv] = {"qty": padded_qty, **empty_value_fields}
 				# Fill actual values from variants (multiple rows share same row_index)
 				for variant_row in variants:
 					v_attrs = _variant_attrs(variant_row[item_field], [primary])
@@ -724,7 +756,10 @@ def ungroup_items_from_ui(item_details, parent_doctype, keep_zero=False, *, conf
 			if has_primary:
 				primary = entry["primary_attribute"]
 				for pv, vals in values_dict.items():
-					qty = (vals or {}).get("qty") or 0
+					qty = (vals or {}).get("qty")
+					if qty is None and config.get("blank_uncounted_cells"):
+						continue
+					qty = qty or 0
 					if not qty and not keep_zero:
 						continue
 					attrs = dict(base_attrs)

@@ -69,6 +69,7 @@ class TestReworkSourceFilter(FrappeTestCase):
 		seed_grn = frappe.get_doc(
 			{
 				"doctype": "YRP Goods Received Note",
+				"supplier_document_no": "_TEST-SUP-DOC",
 				"against": "YRP Work Order",
 				"against_id": seed_wo.name,
 				"posting_date": nowdate(),

@@ -11,6 +11,7 @@ from frappe import _
 from frappe.utils import flt
 
 from yrp.attribute_links import value as _attribute_value
+from yrp.stock.secondary_uom import apply_secondary_quantities, get_item_secondary_uoms, get_variant_stage
 from yrp.yrp.doctype.yrp_item.yrp_item import get_parent_item
 
 
@@ -36,6 +37,7 @@ def resolve_item_uom(item_variant):
 		)
 
 	transaction_uom = stock_uom
+	attribute_value = None
 	if item.dependent_attribute:
 		if not item.dependent_attribute_mapping:
 			frappe.throw(
@@ -45,15 +47,7 @@ def resolve_item_uom(item_variant):
 				).format(parent_item, item.dependent_attribute)
 			)
 
-		attribute_value = frappe.db.get_value(
-			"Item Variant Attribute",
-			{
-				"parent": item_variant,
-				"parenttype": "Item",
-				"attribute": item.dependent_attribute,
-			},
-			"attribute_value",
-		)
+		attribute_value = get_variant_stage(item, item_variant)
 		if not attribute_value:
 			frappe.throw(
 				_(
@@ -97,12 +91,17 @@ def resolve_item_uom(item_variant):
 				).format(parent_item, transaction_uom, stock_uom)
 			)
 
+	secondary = get_item_secondary_uoms(item, attribute_value)
 	return frappe._dict(
 		item=parent_item,
 		uom=transaction_uom,
 		stock_uom=stock_uom,
 		conversion_factor=conversion_factor,
-		secondary_uom=item.secondary_unit_of_measure,
+		secondary_uom=secondary.primary,
+		secondary_uoms=secondary.uoms,
+		mandatory_secondary_uoms=secondary.mandatory,
+		default_secondary_uom=secondary.default,
+		secondary_rule=secondary,
 	)
 
 
@@ -113,9 +112,11 @@ def apply_item_uom(row, item_field="item_variant"):
 		return frappe._dict()
 
 	details = resolve_item_uom(item_variant)
-	for fieldname in ("uom", "stock_uom", "conversion_factor", "secondary_uom"):
+	for fieldname in ("uom", "stock_uom", "conversion_factor"):
 		if row.meta.get_field(fieldname):
 			row.set(fieldname, details.get(fieldname))
+	if row.meta.get_field("secondary_uom"):
+		apply_secondary_quantities(row, details.secondary_rule)
 	return details
 
 

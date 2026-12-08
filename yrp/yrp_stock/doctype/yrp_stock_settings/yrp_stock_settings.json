@@ -13,6 +13,7 @@
   "default_received_type",
   "default_rejected_received_type",
   "freight_allocation_method",
+  "return_gain_tolerance",
   "column_break_stock_1",
   "default_valuation_method",
   "allow_negative_stock",
@@ -87,6 +88,13 @@
    "label": "Freight Allocation Method",
    "options": "By Quantity\nBy Value\nManual",
    "description": "How GRN.freight_charges is split across receipt lines. By Quantity → share by stock_qty. By Value → share by row.amount; falls back to By Quantity when total amount is zero. Manual → sum of per-row freight_amount must equal freight_charges; submit is blocked otherwise."
+  },
+  {
+   "default": "0",
+   "fieldname": "return_gain_tolerance",
+   "fieldtype": "Percent",
+   "label": "Return Gain Tolerance %",
+   "description": "A Delivery Challan return may exceed the unconsumed quantity by this percent of the net delivered quantity (weight gain). Quantity above the job worker's stock is booked into the receiving warehouse as gain. 0 disables gain."
   },
   {
    "fieldname": "column_break_stock_1",
@@ -181,7 +189,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-03-26 10:00:00.000000",
+ "modified": "2026-11-30 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "YRP Stock",
  "name": "YRP Stock Settings",

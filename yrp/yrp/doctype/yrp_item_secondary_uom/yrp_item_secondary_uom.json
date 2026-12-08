@@ -1,0 +1,57 @@
+{
+ "actions": [],
+ "creation": "2026-12-03 13:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "stage",
+  "uom",
+  "is_default",
+  "is_mandatory"
+ ],
+ "fields": [
+  {
+   "depends_on": "eval:parent.dependent_attribute",
+   "description": "Dependent Attribute value this rule applies to; leave blank for every stage without its own rows",
+   "fieldname": "stage",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Stage"
+  },
+  {
+   "fieldname": "uom",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "UOM",
+   "options": "UOM",
+   "reqd": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "is_default",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Default"
+  },
+  {
+   "default": "0",
+   "description": "Secondary Qty in this UOM is required on every transaction row",
+   "fieldname": "is_mandatory",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Manage Stock"
+  }
+ ],
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-03 15:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "YRP",
+ "name": "YRP Item Secondary UOM",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

@@ -261,6 +261,7 @@ scheduler_events = {
 
 doc_events = {
 	"Customer": {"on_update": "yrp.yrp_retail.retailer.sync_customer_partner"},
+	"Item Group": {"validate": "yrp.stock.secondary_uom.validate_item_group"},
 	"Item": {
 		"before_rename": "yrp.yrp_retail.item_template.guard_policy_merge",
 		"before_validate": ["yrp.yrp_retail.pricing.lock_pricing_policy", "yrp.yrp_retail.item_template.apply_template"],
@@ -434,6 +435,8 @@ override_whitelisted_methods = {
 # -----------------------------------------------------------
 
 # ignore_links_on_delete = ["Communication", "ToDo"]
+# Vouchers mark their own secondary ledger entries cancelled; those entries never block a cancel.
+ignore_links_on_delete = ["YRP Secondary Stock Ledger Entry"]
 
 # Request Events
 # ----------------

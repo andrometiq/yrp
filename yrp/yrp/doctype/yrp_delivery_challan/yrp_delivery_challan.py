@@ -223,7 +223,9 @@ class YRPDeliveryChallan(Document):
 			row.ref_doctype = "YRP Work Order Deliverables"
 			row.ref_docname = target.name
 			row.pending_quantity = target.pending_quantity
+		self.validate_against_correction_pending()
 
+	def validate_against_correction_pending(self):
 		corr_cache = {}
 		for row in self.get("correction_items") or []:
 			name = row.work_order_correction
@@ -323,7 +325,9 @@ class YRPDeliveryChallan(Document):
 
 		if changed:
 			_update_work_order_status(self.work_order)
+		self.update_correction_deliverables(cancel=cancel)
 
+	def update_correction_deliverables(self, cancel=False):
 		by_corr = {}
 		for row in self.get("correction_items") or []:
 			by_corr.setdefault(row.work_order_correction, []).append(row)
@@ -896,6 +900,16 @@ def _dc_item_dimension_values(delivery_challan, row):
 	return {fieldname: base.get(fieldname) for fieldname in get_dimension_fieldnames()}
 
 
+def get_return_gain_tolerance():
+	"""Return Gain Tolerance % from YRP Stock Settings."""
+	return flt(frappe.db.get_single_value("YRP Stock Settings", "return_gain_tolerance"))
+
+
+def get_return_gain_allowance(net_delivered):
+	"""Quantity a return may exceed the unconsumed quantity by (weight gain)."""
+	return max(flt(net_delivered), 0) * get_return_gain_tolerance() / 100
+
+
 @frappe.whitelist()
 def get_return_delivery_items(doc_name):
 	"""Return F15-style DC return choices with authoritative available qty."""
@@ -929,9 +943,10 @@ def get_return_delivery_items(doc_name):
 			**dimensions,
 		)
 		stock_available_in_uom = max(flt(source_stock) / conversion_factor, 0)
-		returnable = min(dc_remaining, unconsumed, stock_available_in_uom)
-		if returnable <= 0:
+		if min(dc_remaining, unconsumed, stock_available_in_uom) <= 0:
 			continue
+		gain_allowance = get_return_gain_allowance(net_delivered)
+		returnable = min(dc_remaining, unconsumed + gain_allowance, stock_available_in_uom + gain_allowance)
 		rows.append(
 			{
 				"delivery_challan_item": dc_item.name,
@@ -995,8 +1010,11 @@ def create_return_grn(doc_name, items, received_type=None):
 			frappe.throw(_("Delivery Challan Item {0} is not returnable.").format(dc_item_name))
 		if quantity > flt(available["returnable_quantity"]) + 0.0001:
 			frappe.throw(
-				_("Return qty {0} exceeds available qty {1} for {2}.").format(
-					quantity, available["returnable_quantity"], dc_item.item_variant
+				_("Return qty {0} exceeds the allowed max {1} for {2} (Return Gain Tolerance {3}%).").format(
+					quantity,
+					available["returnable_quantity"],
+					dc_item.item_variant,
+					f"{get_return_gain_tolerance():g}",
 				)
 			)
 		row = {

@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict';
+import { groupItemsForDisplay } from './groupItemsForDisplay.js';
+import { addSecondaryQuantities, clearSecondaryQuantities, hasRequiredSecondaryQuantity, hasSecondaryQuantity, stageSecondaryRule, formatSecondaryQuantities, secondaryEntries, secondaryRule, setSecondaryEntries } from './secondaryQuantities.mjs';
+
+const mandatory = { uoms: ['Roll', 'Bag'], mandatory: ['Roll', 'Bag'], default: null };
+const optional = { uoms: ['Roll'], mandatory: [], default: 'Roll' };
+
+assert.deepEqual(secondaryEntries({}, mandatory), [{ uom: 'Roll', qty: 0 }, { uom: 'Bag', qty: 0 }], 'one box per Manage Stock UOM');
+assert.deepEqual(secondaryEntries({ secondary_quantities: '[{"uom":"Bag","qty":4}]' }, mandatory), [{ uom: 'Roll', qty: 0 }, { uom: 'Bag', qty: 4 }], 'stored JSON fills its UOM box');
+assert.deepEqual(secondaryEntries({}, optional), [{ uom: 'Roll', qty: 0 }], 'without Manage Stock only the Default is offered');
+assert.deepEqual(secondaryEntries({ secondary_uom: 'Bag', secondary_qty: 3 }, mandatory), [{ uom: 'Roll', qty: 0 }, { uom: 'Bag', qty: 3 }], 'an old pair-only row fills its UOM box');
+assert.equal(hasRequiredSecondaryQuantity({ secondary_quantities: [{ uom: 'Bag', qty: 1 }] }, mandatory), true, 'any one Manage Stock UOM is enough');
+assert.equal(hasRequiredSecondaryQuantity({}, mandatory), false, 'Manage Stock needs one quantity above zero');
+assert.equal(hasRequiredSecondaryQuantity({}, optional), true, 'a Default UOM stays optional');
+assert.deepEqual(secondaryEntries({}, { uoms: [], mandatory: [], default: null }), [], 'no rule, no box');
+assert.deepEqual(secondaryRule(null, 'Kg'), { uoms: ['Kg'], mandatory: [], default: 'Kg' }, 'old payloads fall back to the offered UOM');
+assert.deepEqual(secondaryRule(null, '').uoms, [], 'no UOM, no rule');
+assert.deepEqual(secondaryRule({ uoms: [], mandatory: [], default: null }, 'Kg').uoms, [], 'an empty stage rule offers nothing');
+const staged = { dependent_attribute: 'Stage', secondary_uoms: optional, dependent_attribute_details: { attr_list: { Cut: { secondary_uoms: mandatory }, Pack: {} } } };
+assert.equal(stageSecondaryRule(staged, 'Cut'), mandatory, 'each stage has its own rule');
+assert.deepEqual(stageSecondaryRule(staged, 'Pack').uoms, [], 'a stage without rows has no secondary UOM');
+assert.equal(stageSecondaryRule(staged, ''), null, 'no stage chosen yet');
+assert.equal(stageSecondaryRule({ secondary_uoms: optional }, 'Cut'), optional, 'without a Dependent Attribute the Item rule applies');
+
+const cell = {};
+setSecondaryEntries(cell, [{ uom: 'Roll', qty: 0 }, { uom: 'Bag', qty: 4 }]);
+assert.deepEqual([cell.secondary_uom, cell.secondary_qty], ['Bag', 4], 'pair mirrors the first filled entry');
+setSecondaryEntries(cell, [{ uom: 'Roll', qty: '2' }, { uom: 'Bag', qty: 4 }]);
+assert.deepEqual(cell, { secondary_quantities: [{ uom: 'Roll', qty: 2 }, { uom: 'Bag', qty: 4 }], secondary_uom: 'Roll', secondary_qty: 2 }, 'pair mirrors the first entry');
+assert.equal(formatSecondaryQuantities(cell), '2 Roll · 4 Bag');
+assert.equal(formatSecondaryQuantities({ secondary_uom: 'Roll', secondary_qty: 0 }), '', 'zero quantities are not shown');
+assert.deepEqual(addSecondaryQuantities(cell, { secondary_uom: 'Bag', secondary_qty: 1 }), [{ uom: 'Roll', qty: 2 }, { uom: 'Bag', qty: 5 }], 'display totals add per UOM');
+const quantities = (roll, bag) => ({ qty: 1, secondary_uom: 'Roll', secondary_qty: roll, secondary_quantities: [{ uom: 'Roll', qty: roll }, { uom: 'Bag', qty: bag }] });
+const [merged] = groupItemsForDisplay([{ items: [{ name: 'X', row_index: 0, values: { S: quantities(2, 4) } }, { name: 'X', row_index: 1, values: { S: quantities(1, 1) } }] }])[0].items;
+assert.deepEqual(merged.values.S.secondary_quantities, [{ uom: 'Roll', qty: 3 }, { uom: 'Bag', qty: 5 }], 'merged display rows add each UOM');
+assert.equal(merged.values.S.secondary_qty, 3, 'merged pair follows the first UOM');
+const cloned = quantities(0, 4);
+assert.equal(hasSecondaryQuantity(cloned), true, 'a later UOM counts as entered');
+clearSecondaryQuantities(cloned);
+assert.deepEqual([cloned.secondary_qty, cloned.secondary_quantities], [0, [{ uom: 'Roll', qty: 0 }, { uom: 'Bag', qty: 0 }]], 'clearing zeroes every UOM');
+assert.equal(hasSecondaryQuantity(cloned), false);
+console.log('secondaryQuantities tests passed');

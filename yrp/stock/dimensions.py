@@ -29,10 +29,12 @@ def assert_safe_fieldname(fn):
 # DocTypes that receive dimension Link fields for ALL dimensions
 STOCK_DOCTYPES = [
 	"YRP Stock Ledger Entry",
+	"YRP Secondary Stock Ledger Entry",
 	"YRP Bin",
 	"YRP Stock Entry Detail",
 	"YRP Stock Update Detail",
 	"YRP Stock Reconciliation Item",
+	"YRP Secondary Stock Reconciliation Item",
 	"Purchase Order Item",
 	"YRP Stock Reservation Entry",
 	"YRP Repost Item Valuation",
@@ -51,6 +53,7 @@ OPERATIONAL_DOCTYPES = [
 	"YRP Delivery Challan",
 	"YRP Goods Received Note",
 	"YRP Process Cost",
+	"YRP Secondary Stock Reconciliation",
 ]
 
 OPERATIONAL_DIMENSION_FIELD_OVERRIDES = {
@@ -59,6 +62,8 @@ OPERATIONAL_DIMENSION_FIELD_OVERRIDES = {
 		"reqd": 0,
 		"mandatory_depends_on": "eval:doc.against!='Purchase Order'",
 	},
+	# Only narrows Get Items; each row carries its own Lot.
+	"YRP Secondary Stock Reconciliation": {"reqd": 0},
 }
 
 # These child tables belong to operational documents that already carry the
@@ -75,6 +80,8 @@ OPERATIONAL_CHILD_DOCTYPES = {
 # are not forced to choose a stock-quality bucket before receipt.
 OPTIONAL_DIMENSION_DOCTYPES = {
 	"Purchase Order Item",
+	# Counted rows copy the dimensions of the ledger bucket, blank values included.
+	"YRP Secondary Stock Reconciliation Item",
 }
 
 

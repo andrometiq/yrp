@@ -112,6 +112,7 @@ def _work_order_grn(wo, qty=5):
 	grn = frappe.get_doc(
 		{
 			"doctype": "YRP Goods Received Note",
+			"supplier_document_no": "_TEST-SUP-DOC",
 			"against": "YRP Work Order",
 			"against_id": wo.name,
 			"to_warehouse": frappe.db.get_value("Warehouse", {"supplier": wo.delivery_location}, "name"),
@@ -753,6 +754,7 @@ class TestPurchaseInvoice(FrappeTestCase):
 			grn = frappe.get_doc(
 				{
 					"doctype": "YRP Goods Received Note",
+					"supplier_document_no": "_TEST-SUP-DOC",
 					"against": "Purchase Order",
 					"against_id": po.name,
 					"to_warehouse": warehouse,
@@ -833,3 +835,76 @@ class TestPurchaseInvoice(FrappeTestCase):
 				"current_valuation_rate",
 			)
 			self.assertAlmostEqual(flt(current_rate), 13)
+
+
+class TestWorkOrderCloseBypass(FrappeTestCase):
+	OPEN_STATUS = {"all_closed": False, "open_work_orders": ["WO-OPEN"], "close_request_wos": []}
+
+	def approve_open_invoice(self, roles):
+		module = "yrp.yrp.doctype.yrp_purchase_invoice.yrp_purchase_invoice"
+		doc = frappe._dict(name="PI-1", docstatus=0, against="YRP Work Order", senior_merch_approved_by=None)
+		doc.append = lambda *args: None
+		doc.save = lambda **kwargs: None
+		with (
+			patch.object(frappe, "get_doc", return_value=doc),
+			patch.object(frappe, "get_roles", return_value=roles),
+			patch(f"{module}.get_merch_roles", return_value="merch_manager"),
+			patch(f"{module}._override_pi_approve", return_value=False),
+			patch(f"{module}.check_all_wo_closed", return_value=self.OPEN_STATUS),
+		):
+			return frappe.get_attr(f"{module}.approve_invoice")("PI-1")
+
+	def test_system_manager_approves_with_open_work_order(self):
+		self.assertEqual(self.approve_open_invoice(["Merch Manager", "System Manager"]), "Approved")
+
+	def test_other_approver_is_blocked_by_open_work_order(self):
+		with self.assertRaisesRegex(
+			frappe.ValidationError, "Cannot approve before closing all Work Orders: WO-OPEN"
+		):
+			self.approve_open_invoice(["Merch Manager"])
+
+	def test_system_manager_submits_approved_invoice_with_open_work_order(self):
+		module = "yrp.yrp.doctype.yrp_purchase_invoice.yrp_purchase_invoice"
+		doc = frappe._dict(grn=[1], items=[1], against="YRP Work Order", approved_by="a@b.c")
+		doc.get = lambda key: doc[key]
+		for roles, blocked in ((["System Manager"], False), (["Merch Manager"], True)):
+			with (
+				self.subTest(roles=roles),
+				patch.object(frappe, "get_roles", return_value=roles),
+				patch(f"{module}._override_pi_approve", return_value=False),
+				patch(f"{module}.check_all_wo_closed", return_value=self.OPEN_STATUS),
+				patch(f"{module}.update_wo_billed_qty") as update_billed,
+			):
+				if blocked:
+					with self.assertRaisesRegex(frappe.ValidationError, "All Work Orders must be closed"):
+						PurchaseInvoice.before_submit(doc)
+				else:
+					PurchaseInvoice.before_submit(doc)
+					update_billed.assert_called_once_with(doc)
+
+	def test_invoice_approved_by_system_manager_submits_with_open_work_order(self):
+		module = "yrp.yrp.doctype.yrp_purchase_invoice.yrp_purchase_invoice"
+		approver_roles = {"sm@example.com": ["System Manager"], "mm@example.com": ["Merch Manager"]}
+		for approved_by, blocked in (("sm@example.com", False), ("mm@example.com", True), (None, True)):
+			doc = frappe._dict(grn=[1], items=[1], against="YRP Work Order", approved_by=approved_by)
+			doc.get = lambda key, doc=doc: doc[key]
+			with (
+				self.subTest(approved_by=approved_by),
+				patch.object(
+					frappe,
+					"get_roles",
+					side_effect=lambda user=None: approver_roles.get(user, ["Accounts User"]),
+				),
+				patch(f"{module}._override_pi_approve", return_value=False),
+				patch(f"{module}.check_all_wo_closed", return_value=self.OPEN_STATUS),
+				patch(f"{module}.update_wo_billed_qty") as update_billed,
+			):
+				if not blocked:
+					PurchaseInvoice.before_submit(doc)
+					update_billed.assert_called_once_with(doc)
+				elif approved_by:
+					with self.assertRaisesRegex(frappe.ValidationError, "All Work Orders must be closed"):
+						PurchaseInvoice.before_submit(doc)
+				else:
+					with self.assertRaisesRegex(frappe.ValidationError, "Invoice is not approved"):
+						PurchaseInvoice.before_submit(doc)

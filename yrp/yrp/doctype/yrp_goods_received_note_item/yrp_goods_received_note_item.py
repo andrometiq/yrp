@@ -1,7 +1,9 @@
 from frappe.model.document import Document
 
+from yrp.stock.secondary_uom import SecondaryQuantitiesRow
 
-class YRPGoodsReceivedNoteItem(Document):
+
+class YRPGoodsReceivedNoteItem(SecondaryQuantitiesRow, Document):
 	pass
 
 

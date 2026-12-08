@@ -113,6 +113,9 @@ def _make_parent_work_order(qty=10):
 	with _without_host_lot_process_validation():
 		wo.insert(ignore_permissions=True)
 		wo.submit()
+	# GRN allowance is based on delivered qty, so treat the deliverables as fully delivered.
+	for row in wo.deliverables:
+		row.db_set("pending_quantity", 0, update_modified=False)
 	return wo, supplier_wh, delivery_wh, item_variant, uom
 
 
@@ -121,6 +124,7 @@ def _make_parent_grn(wo, supplier_wh, delivery_wh, item_variant, uom, received_t
 	grn = frappe.get_doc(
 		{
 			"doctype": "YRP Goods Received Note",
+			"supplier_document_no": "_TEST-SUP-DOC",
 			"against": "YRP Work Order",
 			"against_id": wo.name,
 			"posting_date": nowdate(),
@@ -237,6 +241,7 @@ class TestReworkFlow(FrappeTestCase):
 		grn = frappe.get_doc(
 			{
 				"doctype": "YRP Goods Received Note",
+				"supplier_document_no": "_TEST-SUP-DOC",
 				"against": "YRP Work Order",
 				"against_id": rework_wo.name,
 				"delivery_challan": dc.name,

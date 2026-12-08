@@ -10,6 +10,7 @@ from frappe.model.document import Document
 
 from yrp.attribute_links import value as _attribute_value
 from yrp.attribute_values import get_mapping_document
+from yrp.stock.secondary_uom import get_secondary_uom_stages, validate_secondary_uom_rows
 from yrp.yrp.doctype.yrp_item.yrp_item import _create_dependent_attribute_mapping
 from yrp.yrp.doctype.yrp_item_dependent_attribute_mapping.yrp_item_dependent_attribute_mapping import (
 	get_dependent_attribute_details,
@@ -17,7 +18,6 @@ from yrp.yrp.doctype.yrp_item_dependent_attribute_mapping.yrp_item_dependent_att
 
 PREFILL_FIELDS = {
 	"stock_uom": "default_unit_of_measure",
-	"secondary_unit_of_measure": "secondary_unit_of_measure",
 	"primary_attribute": "primary_attribute",
 	"dependent_attribute": "dependent_attribute",
 	"dependent_attribute_mapping": "dependent_attribute_mapping",
@@ -28,6 +28,7 @@ PREFILL_TABLES = {
 	"yrp_categories": "categories",
 	"taxes": "taxes",
 	"item_defaults": "item_defaults",
+	"secondary_uoms": "secondary_uoms",
 }
 
 
@@ -104,6 +105,7 @@ class YRPItemMasterTemplate(Document):
 				.format(self.name))
 		validate_template(self)
 		self._validate_default_uom()
+		validate_secondary_uom_rows(self.secondary_uoms, get_secondary_uom_stages(self))
 		self._validate_primary_attribute()
 		self._duplicate_mappings_on_create()
 		self._ensure_attribute_mappings_exist()

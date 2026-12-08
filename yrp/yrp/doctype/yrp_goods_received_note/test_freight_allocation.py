@@ -98,6 +98,7 @@ def _grn_from_po(po, freight=0, full=True):
 			"posting_date": nowdate(),
 			"posting_time": nowtime(),
 			"to_warehouse": po.set_warehouse,
+			"supplier_document_no": "_TEST-SUP-DOC",
 			"supplier_address": po.supplier_address
 			or _address(f"_T Freight Supplier Address {frappe.generate_hash(length=6)}"),
 			"delivery_address": po.shipping_address

@@ -305,6 +305,7 @@ def _purchase_order_grn(po, qty, dimensions=None):
 		{
 			"doctype": "YRP Goods Received Note",
 			"against": "Purchase Order",
+			"supplier_document_no": "_TEST-SUP-DOC",
 			"against_id": po.name,
 			"posting_date": nowdate(),
 			"posting_time": nowtime(),

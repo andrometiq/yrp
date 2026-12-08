@@ -36,8 +36,9 @@ const otherInputs = ref([
 ]);
 const table_fields = ref([
     { name: 'rate', label: 'Rate', uses_primary_attribute: 1 },
+    { name: 'secondary_qty', label: 'Secondary Qty', uses_primary_attribute: 1, uom_field: 'secondary_uom' },
 ]);
-const qty_fields = ref(['rate']);
+const qty_fields = ref(['rate', 'secondary_qty']);
 const args = ref({
     docstatus: cur_frm.doc.docstatus,
     item_query: function () { return { filters: { is_stock_item: 1, variant_of: ["is", "not set"] } }; }

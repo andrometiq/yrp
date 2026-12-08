@@ -120,6 +120,7 @@ def _make_rework_cycle(parent_process_rate):
 			"against": "YRP Work Order",
 			"against_id": rework_wo.name,
 			"delivery_challan": dc.name,
+			"supplier_document_no": "_TEST-SUP-DOC",
 			"posting_date": nowdate(),
 			"posting_time": nowtime(),
 			"supplier": rework_wo.supplier,

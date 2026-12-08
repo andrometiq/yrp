@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { setSplitComment, buildLogicalReceiptRows, allowedLotsForEntry, lotChoicesForEntry, canEditLotForEntry, itemsNeedLotEditor, unusedLotsForEntry } from './grnReceiptRows.mjs';
+import { getReceiptAttributeLabels, setSplitComment, buildLogicalReceiptRows, allowedLotsForEntry, lotChoicesForEntry, canEditLotForEntry, itemsNeedLotEditor, unusedLotsForEntry } from './grnReceiptRows.mjs';
 
 const lots = { 'PO-1': ['OWN-1', 'LINKED', 'SECOND'], 'PO-2': ['OWN-2', 'LINKED', 'SECOND'], 'PO-3': ['ONLY'], 'PO-4': [] }
 const entry = { dimensions: { lot: 'OWN-1' }, values: { S: { ref_docname: 'PO-1' } } }
@@ -60,3 +60,9 @@ setSplitComment(commentRow.splits[0], 'Pressed')
 assert.deepEqual(commentItems[0].items.map((item) => item.comments), ['Pressed', 'Pressed', 'Keep'], 'a split comment reaches every saved row of that Received Type only')
 assert.equal(commentRow.splits[0].entry.comments, 'Pressed', 'the shown split keeps the typed comment')
 console.log('Desk GRN lot options and comments: 46 assertions passed')
+
+const setRow = (attributes, setCombination) => ({ attributes, attributeFields: Object.keys(attributes).filter((key) => attributes[key]), setCombination })
+assert.deepEqual(getReceiptAttributeLabels(setRow({ Stage: 'Cut', Panel: 'Front', Colour: 'White' }, { major_colour: 'Wine' })), ['Cut', 'Front', 'White (Wine)'], 'major colour sits beside Colour')
+assert.deepEqual(getReceiptAttributeLabels(setRow({ Panel: 'Bottom Left', Colour: 'Maroon' }, { major_colour: 'Beige', major_part: 'Top' })), ['Bottom Left', 'Maroon (Beige)', 'Set: Top'], 'set line keeps the major part')
+assert.deepEqual(getReceiptAttributeLabels(setRow({ Colour: 'Wine' }, { major_colour: 'Wine' })), ['Wine'], 'same colour shows once')
+assert.deepEqual(getReceiptAttributeLabels(setRow({ Panel: 'Front' }, { major_colour: 'Navy' })), ['Front', 'Set: Navy'], 'without a Colour attribute the set line keeps the major colour')

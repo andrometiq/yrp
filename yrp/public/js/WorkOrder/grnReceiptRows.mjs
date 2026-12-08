@@ -1,3 +1,5 @@
+import { attributeDisplay } from '../Stock/attributeDisplay.mjs';
+
 function toNumber(value) {
 	const numberValue = Number(value || 0);
 	return Number.isFinite(numberValue) ? numberValue : 0;
@@ -31,6 +33,16 @@ function normalizedSetCombination(value) {
 		}
 	}
 	return value;
+}
+
+/** Attribute labels for a receipt row; Colour carries the major colour, the set line keeps what is left. */
+export function getReceiptAttributeLabels(row) {
+	const item = { attributes: row.attributes, set_combination: row.setCombination };
+	const labels = (row.attributeFields || []).map((fieldname) => attributeDisplay(item, fieldname)).filter(Boolean);
+	const setColour = row.attributes?.Colour ? '' : row.setCombination?.major_colour;
+	const setPart = row.setCombination?.major_part;
+	if (setColour || setPart) labels.push(`Set: ${[setColour, setPart].filter(Boolean).join(' / ')}`);
+	return labels;
 }
 
 function getColumns(group, entry) {
