@@ -284,6 +284,18 @@ class TestItemSecondaryUOMs(FrappeTestCase):
 			row.secondary_uom, row.secondary_qty = "Bag", 2
 			self.assertTrue(is_secondary_pair_edited(row))
 
+	def test_print_shows_each_secondary_uom_not_the_stored_list(self):
+		row = frappe.new_doc("YRP Stock Entry Detail")
+		row.secondary_quantities = json.dumps([{"uom": "Roll", "qty": 4.0}, {"uom": "Bag", "qty": 6.0}])
+		self.assertEqual(row.get_formatted("secondary_quantities"), "Roll: 4, Bag: 6")
+		row.secondary_quantities = json.dumps([{"uom": "Roll", "qty": 2.5}, {"uom": "Bag", "qty": 0}])
+		self.assertEqual(row.get_formatted("secondary_quantities"), "Roll: 2.5")
+		row.secondary_quantities = json.dumps([{"uom": "Roll", "qty": 0}])
+		self.assertEqual(row.get_formatted("secondary_quantities"), "-")
+		row.secondary_quantities = None
+		self.assertEqual(row.get_formatted("secondary_quantities"), "-")
+		self.assertEqual(frappe.get_meta("YRP Stock Entry Detail").get_field("secondary_qty").print_hide, 1)
+
 	def test_default_only_item_rejects_another_uom(self):
 		item = _item([{"uom": "Roll", "is_default": 1}, {"uom": "Bag"}]).insert(ignore_permissions=True)
 		row = _dc_row(item.name, [{"uom": "Roll", "qty": 2}])

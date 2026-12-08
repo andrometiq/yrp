@@ -147,7 +147,7 @@
   {
    "fieldname": "secondary_qty",
    "fieldtype": "Float",
-   "label": "Secondary Qty"
+   "label": "Secondary Qty (First UOM)"
   },
   {
    "fieldname": "secondary_uom",
@@ -160,7 +160,7 @@
    "fieldname": "secondary_quantities",
    "fieldtype": "JSON",
    "hidden": 1,
-   "label": "Secondary Quantities"
+   "label": "Secondary Qty"
   },
   {
    "fieldname": "supplier",
@@ -173,7 +173,7 @@
  ],
  "is_submittable": 1,
  "links": [],
- "modified": "2026-12-03 13:00:00.000000",
+ "modified": "2026-12-07 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "YRP Stock",
  "name": "YRP Stock Reservation Entry",

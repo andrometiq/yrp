@@ -160,6 +160,27 @@ def read_secondary_quantities(row):
 	return [entry for entry in entries if entry["uom"] not in replaced] + [pair]
 
 
+class SecondaryQuantitiesRow:
+	"""Mixin for item rows: prints secondary_quantities as 'Roll: 4, Bag: 6' instead of the stored list."""
+
+	def get_formatted(self, fieldname, *args, **kwargs):
+		if fieldname == QUANTITIES_FIELD:
+			return format_secondary_quantities(self)
+		return super().get_formatted(fieldname, *args, **kwargs)
+
+
+def format_secondary_quantities(row):
+	"""'Roll: 4, Bag: 6' for the row's non-zero secondary quantities, or '-' when there are none."""
+	return (
+		", ".join(
+			f"{entry['uom']}: {flt(entry['qty'], 3):g}"
+			for entry in get_stored_secondary_quantities(row)
+			if flt(entry["qty"], 3)
+		)
+		or "-"
+	)
+
+
 def get_stored_secondary_quantities(row):
 	"""The row's secondary_quantities JSON as [{uom, qty}], ignoring the legacy pair."""
 	raw = row.get(QUANTITIES_FIELD)

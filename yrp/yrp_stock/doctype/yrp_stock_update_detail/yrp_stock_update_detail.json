@@ -44,12 +44,14 @@
   {
    "fieldname": "table_index",
    "fieldtype": "Int",
-   "label": "Table Index"
+   "label": "Table Index",
+   "print_hide": 1
   },
   {
    "fieldname": "row_index",
    "fieldtype": "Int",
-   "label": "Row Index"
+   "label": "Row Index",
+   "print_hide": 1
   },
   {
    "fieldname": "rate",
@@ -85,25 +87,27 @@
   {
    "fieldname": "secondary_qty",
    "fieldtype": "Float",
-   "label": "Secondary Qty"
+   "label": "Secondary Qty (First UOM)",
+   "print_hide": 1
   },
   {
    "fieldname": "secondary_uom",
    "fieldtype": "Link",
    "label": "Secondary UOM",
    "options": "UOM",
-   "read_only": 1
+   "read_only": 1,
+   "print_hide": 1
   },
   {
    "fieldname": "secondary_quantities",
    "fieldtype": "JSON",
    "hidden": 1,
-   "label": "Secondary Quantities"
+   "label": "Secondary Qty"
   }
  ],
  "istable": 1,
  "links": [],
- "modified": "2026-12-03 13:00:00.000000",
+ "modified": "2026-12-07 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "YRP Stock",
  "name": "YRP Stock Update Detail",

@@ -139,14 +139,16 @@
    "label": "Reference Doctype",
    "options": "\nYRP Work Order Deliverables",
    "read_only": 1,
-   "search_index": 1
+   "search_index": 1,
+   "print_hide": 1
   },
   {
    "fieldname": "ref_docname",
    "fieldtype": "Dynamic Link",
    "label": "Reference Row",
    "options": "ref_doctype",
-   "read_only": 1
+   "read_only": 1,
+   "print_hide": 1
   },
   {
    "fieldname": "work_order_correction",
@@ -159,18 +161,21 @@
    "fieldname": "table_index",
    "fieldtype": "Int",
    "label": "Table Index",
-   "read_only": 1
+   "read_only": 1,
+   "print_hide": 1
   },
   {
    "fieldname": "row_index",
    "fieldtype": "Data",
    "label": "Row Index",
-   "read_only": 1
+   "read_only": 1,
+   "print_hide": 1
   },
   {
    "fieldname": "set_combination",
    "fieldtype": "JSON",
-   "label": "Set Combination"
+   "label": "Set Combination",
+   "print_hide": 1
   },
   {
    "fieldname": "comments",
@@ -180,27 +185,29 @@
   {
    "fieldname": "secondary_qty",
    "fieldtype": "Float",
-   "label": "Secondary Qty"
+   "label": "Secondary Qty (First UOM)",
+   "print_hide": 1
   },
   {
    "fieldname": "secondary_uom",
    "fieldtype": "Link",
    "label": "Secondary UOM",
    "options": "UOM",
-   "read_only": 1
+   "read_only": 1,
+   "print_hide": 1
   },
   {
    "fieldname": "secondary_quantities",
    "fieldtype": "JSON",
    "hidden": 1,
-   "label": "Secondary Quantities"
+   "label": "Secondary Qty"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2026-12-03 13:00:00.000000",
+ "modified": "2026-12-07 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "YRP",
  "name": "YRP Delivery Challan Item",
