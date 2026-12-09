@@ -249,6 +249,11 @@ class YRPDeliveryNote(Document):
 	def cancel_issue_entries(self):
 		"""Return the stock still issued for this note, such as a migrated dispatch."""
 		for row in self.get_issue_entries():
+			# Migrated reservations point at the dispatch with the old "Packing Slip" voucher type.
+			for name in frappe.get_all(
+				RESERVATION, filters={"stock_entry": row.name, "docstatus": 1}, pluck="name", order_by="creation"
+			):
+				cancel_reservation(name)
 			entry = frappe.get_doc(STOCK_ENTRY, row.name)
 			entry.flags.ignore_permissions = True
 			entry.flags.cancel_from_delivery_note = True

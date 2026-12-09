@@ -591,6 +591,21 @@ class TestStocklessNotes(DeliveryNoteFixtures):
 		self.assertEqual(frappe.db.get_value("YRP Stock Entry", entry, "docstatus"), 2)
 		self.assertEqual((self.get_live_ledger_rows(entry), self.get_bin()), (0, (10, 0)))
 
+	def test_keep_invoice_cancel_releases_a_migrated_reservation(self):
+		note = self.make_stockless_note(skip_stock=1)
+		entry = self.make_migrated_dispatch(note, 4)
+		reservation = frappe.get_doc({"doctype": "YRP Stock Reservation Entry", "item_code": self.item,
+			"warehouse": self.warehouse, "voucher_type": "Packing Slip", "voucher_no": note.name,
+			"stock_entry": entry, "stock_uom": self.uom, "available_qty": 4, "voucher_qty": 4,
+			"reserved_qty": 4, "delivered_qty": 4, **self.dimensions})
+		reservation.insert(ignore_permissions=True)
+		reservation.submit()
+		self.invoice(note)
+		frappe.get_doc("YRP Delivery Note", note.name).cancel_keeping_invoices("Wrong goods")
+		self.assertEqual(frappe.db.get_value("YRP Stock Reservation Entry", reservation.name, "docstatus"), 2)
+		self.assertEqual(frappe.db.get_value("YRP Stock Entry", entry, "docstatus"), 2)
+		self.assertEqual((self.get_live_ledger_rows(entry), self.get_bin()[0]), (0, 10))
+
 	def test_plain_cancel_returns_a_migrated_dispatch(self):
 		note = self.make_stockless_note(skip_stock=1)
 		entry = self.make_migrated_dispatch(note, 4)
