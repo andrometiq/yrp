@@ -566,3 +566,35 @@ class TestStocklessNotes(DeliveryNoteFixtures):
 		note.is_return = 1
 		with self.assertRaisesRegex(frappe.ValidationError, "cannot dispatch Sales Order rows"):
 			note.insert()
+
+	def make_migrated_dispatch(self, note, qty):
+		"""A migrated Stock Dispatch: an issue linked to the note only by essdee_yrp's packing_slip field."""
+		if not frappe.get_meta("YRP Stock Entry").has_field("packing_slip"):
+			self.skipTest("Needs the packing_slip field that essdee_yrp adds to YRP Stock Entry.")
+		entry = frappe.get_doc({"doctype": "YRP Stock Entry", "purpose": "Material Issue", "posting_date": nowdate(),
+			"from_warehouse": self.warehouse, "items": [{"item": self.item, "qty": qty, "uom": self.uom,
+			"row_index": 0, "table_index": 0, **self.dimensions}]}).insert()
+		entry.submit()
+		frappe.db.set_value("YRP Stock Entry", entry.name, {"purpose": "Stock Dispatch", "packing_slip": note.name})
+		return entry.name
+
+	def get_live_ledger_rows(self, entry):
+		return frappe.db.count("YRP Stock Ledger Entry", {"voucher_type": "YRP Stock Entry", "voucher_no": entry,
+			"is_cancelled": 0})
+
+	def test_keep_invoice_cancel_returns_a_migrated_dispatch(self):
+		note = self.make_stockless_note(skip_stock=1)
+		entry = self.make_migrated_dispatch(note, 4)
+		self.invoice(note)
+		self.assertEqual(self.get_bin(), (6, 0))
+		frappe.get_doc("YRP Delivery Note", note.name).cancel_keeping_invoices("Wrong goods")
+		self.assertEqual(frappe.db.get_value("YRP Stock Entry", entry, "docstatus"), 2)
+		self.assertEqual((self.get_live_ledger_rows(entry), self.get_bin()), (0, (10, 0)))
+
+	def test_keep_invoice_cancel_fails_when_a_dispatch_keeps_its_stock(self):
+		note = self.make_stockless_note(skip_stock=1)
+		entry = self.make_migrated_dispatch(note, 4)
+		with unittest.mock.patch(
+			"yrp.yrp_stock.doctype.yrp_stock_entry.yrp_stock_entry.YRPStockEntry.on_cancel"
+		), self.assertRaisesRegex(frappe.ValidationError, f"{entry} still has live stock ledger entries"):
+			frappe.get_doc("YRP Delivery Note", note.name).cancel_keeping_invoices("Wrong goods")
