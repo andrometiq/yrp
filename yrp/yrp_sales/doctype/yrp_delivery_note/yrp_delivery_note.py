@@ -236,8 +236,9 @@ class YRPDeliveryNote(Document):
 	def on_cancel(self):
 		reject_historical(self)
 		if not handle(self, "release"):
+			self.cancel_issue_entries()
 			if self.flags.keep_invoices:
-				self.release_issued_stock()
+				self.cancel_reservations()
 			else:
 				close_voucher_reservations(self.doctype, self.name)
 		self.db_set("status", "Cancelled", update_modified=False)
@@ -245,13 +246,16 @@ class YRPDeliveryNote(Document):
 			for order in sorted({row.sales_order for row in self.items if row.sales_order}):
 				frappe.get_doc("YRP Sales Order", order).update_delivered_qty()
 
-	def release_issued_stock(self):
-		"""Return the stock issued for this note and cancel all its reservations, delivered ones included."""
+	def cancel_issue_entries(self):
+		"""Return the stock still issued for this note, such as a migrated dispatch."""
 		for row in self.get_issue_entries():
 			entry = frappe.get_doc(STOCK_ENTRY, row.name)
 			entry.flags.ignore_permissions = True
 			entry.flags.cancel_from_delivery_note = True
 			entry.cancel()
+
+	def cancel_reservations(self):
+		"""Cancel all reservations of this note, delivered ones included."""
 		for name in frappe.get_all(
 			RESERVATION,
 			filters={"voucher_type": self.doctype, "voucher_no": self.name, "docstatus": 1},

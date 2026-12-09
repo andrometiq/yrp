@@ -591,6 +591,13 @@ class TestStocklessNotes(DeliveryNoteFixtures):
 		self.assertEqual(frappe.db.get_value("YRP Stock Entry", entry, "docstatus"), 2)
 		self.assertEqual((self.get_live_ledger_rows(entry), self.get_bin()), (0, (10, 0)))
 
+	def test_plain_cancel_returns_a_migrated_dispatch(self):
+		note = self.make_stockless_note(skip_stock=1)
+		entry = self.make_migrated_dispatch(note, 4)
+		frappe.get_doc("YRP Delivery Note", note.name).cancel()
+		self.assertEqual(frappe.db.get_value("YRP Stock Entry", entry, "docstatus"), 2)
+		self.assertEqual((self.get_live_ledger_rows(entry), self.get_bin()), (0, (10, 0)))
+
 	def test_keep_invoice_cancel_fails_when_a_dispatch_keeps_its_stock(self):
 		note = self.make_stockless_note(skip_stock=1)
 		entry = self.make_migrated_dispatch(note, 4)
