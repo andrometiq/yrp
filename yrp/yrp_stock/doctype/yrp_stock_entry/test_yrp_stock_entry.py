@@ -369,6 +369,24 @@ class TestStockEntry(FrappeTestCase):
 		cancelled_sles = _get_sles(se.name, cancelled=1)
 		self.assertTrue(len(cancelled_sles) >= 1)
 
+	def test_cancel_reverses_a_migrated_stock_dispatch(self):
+		se = _make_se("Material Issue", from_wh=WH_FROM, qty=7)
+		se.insert(ignore_permissions=True)
+		se.submit()
+		# Migrated dispatches keep the ledger rows of an issue under essdee_yrp's purpose.
+		frappe.db.set_value("YRP Stock Entry", se.name, "purpose", "Stock Dispatch")
+
+		frappe.get_doc("YRP Stock Entry", se.name).cancel()
+
+		self.assertEqual(_get_sles(se.name, cancelled=0), [])
+		self.assertEqual(sorted(row.qty for row in _get_sles(se.name, cancelled=1)), [-7, 7])
+
+	def test_purpose_without_ledger_rule_fails(self):
+		se = _make_se("Material Issue", from_wh=WH_FROM)
+		se.purpose = "Unknown Purpose"
+		with self.assertRaisesRegex(frappe.ValidationError, "Unknown Purpose has no stock ledger rule"):
+			se.get_sl_entries()
+
 
 class TestMaterialReceiptZeroQuantityCells(FrappeTestCase):
 	def test_zero_quantity_cells_without_rate_create_no_rows(self):
