@@ -8,11 +8,12 @@ import frappe
 from frappe import _
 from frappe.contacts.doctype.address.address import get_address_display
 from frappe.model.document import Document
+from frappe.query_builder import Order
 from frappe.utils import cstr, flt, get_datetime, now_datetime
 
 from yrp.stock.dimensions import apply_dimension_defaults, get_dimension_fieldnames, get_mandatory_dimensions
 from yrp.stock.provider import handle
-from yrp.stock.stock_ledger import validate_stock_valuation_period
+from yrp.stock.stock_ledger import validate_ledger_reversed, validate_stock_valuation_period
 from yrp.stock.utils import close_voucher_reservations, get_available_stock
 from yrp.yrp_retail.logic import require, validate_uom_quantity
 from yrp.yrp_retail.pricing import check_rate, get_free_items, get_zero_rate_items
@@ -235,8 +236,9 @@ class YRPDeliveryNote(Document):
 	def on_cancel(self):
 		reject_historical(self)
 		if not handle(self, "release"):
+			self.cancel_issue_entries()
 			if self.flags.keep_invoices:
-				self.release_issued_stock()
+				self.cancel_reservations()
 			else:
 				close_voucher_reservations(self.doctype, self.name)
 		self.db_set("status", "Cancelled", update_modified=False)
@@ -244,13 +246,16 @@ class YRPDeliveryNote(Document):
 			for order in sorted({row.sales_order for row in self.items if row.sales_order}):
 				frappe.get_doc("YRP Sales Order", order).update_delivered_qty()
 
-	def release_issued_stock(self):
-		"""Return the stock issued for this note and cancel all its reservations, delivered ones included."""
+	def cancel_issue_entries(self):
+		"""Return the stock still issued for this note, such as a migrated dispatch."""
 		for row in self.get_issue_entries():
 			entry = frappe.get_doc(STOCK_ENTRY, row.name)
 			entry.flags.ignore_permissions = True
 			entry.flags.cancel_from_delivery_note = True
 			entry.cancel()
+
+	def cancel_reservations(self):
+		"""Cancel all reservations of this note, delivered ones included."""
 		for name in frappe.get_all(
 			RESERVATION,
 			filters={"voucher_type": self.doctype, "voucher_no": self.name, "docstatus": 1},
@@ -260,17 +265,21 @@ class YRPDeliveryNote(Document):
 			cancel_reservation(name)
 
 	def get_issue_entries(self):
-		"""Submitted Stock Entries issued against this note, newest first."""
-		return frappe.get_all(
-			STOCK_ENTRY,
-			filters={"against": self.doctype, "against_id": self.name, "docstatus": 1},
-			fields=["name", "posting_date"],
-			order_by="creation desc, name desc",
-		)
+		"""Submitted Stock Entries issued against this note, newest first.
 
-	def validate_issue_entries_period(self):
-		for entry in self.get_issue_entries():
-			validate_stock_valuation_period(entry.posting_date, STOCK_ENTRY, entry.name)
+		Migrated dispatches link the note only through essdee_yrp's packing_slip field."""
+		entry = frappe.qb.DocType(STOCK_ENTRY)
+		link = (entry.against == self.doctype) & (entry.against_id == self.name)
+		if frappe.get_meta(STOCK_ENTRY).has_field("packing_slip"):
+			link |= entry.packing_slip == self.name
+		return (
+			frappe.qb.from_(entry)
+			.select(entry.name, entry.posting_date)
+			.where(link & (entry.docstatus == 1))
+			.orderby(entry.creation, order=Order.desc)
+			.orderby(entry.name, order=Order.desc)
+			.run(as_dict=True)
+		)
 
 	def validate_no_draft_invoices(self):
 		drafts = frappe.get_all(
@@ -353,7 +362,9 @@ class YRPDeliveryNote(Document):
 		header = lock_delivery_note(self.name)
 		require(header.docstatus == 1, _("Delivery Note {0} must be submitted.").format(self.name))
 		self.validate_no_draft_invoices()
-		self.validate_issue_entries_period()
+		issue_entries = self.get_issue_entries()
+		for entry in issue_entries:
+			validate_stock_valuation_period(entry.posting_date, STOCK_ENTRY, entry.name)
 		cartons.cancel_packing_slips(self.name, include_delivered=True)
 		self.flags.keep_invoices = True
 		self.ignore_linked_doctypes = tuple(
@@ -362,6 +373,8 @@ class YRPDeliveryNote(Document):
 		self.cancel_reason = cstr(reason).strip()
 		self.flags.ignore_permissions = True
 		self.cancel()
+		for entry in issue_entries:
+			validate_ledger_reversed(STOCK_ENTRY, entry.name)
 
 	def cancel_packing_slips(self):
 		reject_historical(self)

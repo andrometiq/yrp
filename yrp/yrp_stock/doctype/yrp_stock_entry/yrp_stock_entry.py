@@ -10,6 +10,9 @@ from frappe.utils import flt
 
 from yrp.stock.job_worker_variant import get_job_worker_stock_variant
 
+# Stock Dispatch is added by essdee_yrp for slip dispatches migrated from the old system.
+ISSUE_PURPOSES = ("Material Issue", "Material Consumed", "Stock Dispatch")
+
 
 class YRPStockEntry(Document):
 	def onload(self):
@@ -195,10 +198,12 @@ class YRPStockEntry(Document):
 		)
 
 	def on_cancel(self):
-		from yrp.stock.stock_ledger import make_sl_entries
+		from yrp.stock.stock_ledger import make_sl_entries, validate_ledger_reversal, validate_ledger_reversed
 
 		sl_entries = self.get_sl_entries(cancel=True)
+		validate_ledger_reversal(self.doctype, self.name, sl_entries)
 		make_sl_entries(sl_entries, cancel=True)
+		validate_ledger_reversed(self.doctype, self.name)
 		self.update_transferred_qty()
 		self.update_dc_completion(cancel=True)
 		self.update_grn_completion(cancel=True)
@@ -206,10 +211,9 @@ class YRPStockEntry(Document):
 	# ------------------------------------------------------------------
 	def validate_warehouses(self):
 		needs_from = self.purpose in (
-			"Material Issue",
+			*ISSUE_PURPOSES,
 			"Send to Warehouse",
 			"Receive at Warehouse",
-			"Material Consumed",
 			"DC Completion",
 			"GRN Completion",
 		)
@@ -258,10 +262,11 @@ class YRPStockEntry(Document):
 		"""Build SL entry dicts for this Stock Entry.
 
 		Material Issue          : -from_warehouse
+		Material Consumed       : -from_warehouse
+		Stock Dispatch          : -from_warehouse
 		Material Receipt        : +to_warehouse
 		Send to Warehouse       : -from_warehouse, +transit
 		Receive at Warehouse    : -transit, +to_warehouse  (linked via outgoing_stock_entry)
-		Material Consumed       : -from_warehouse
 		DC Completion           : -transit, +to_warehouse  (linked via against=Delivery Challan)
 		GRN Completion          : -transit, +to_warehouse  (linked via against=Goods Received Note)
 		"""
@@ -286,7 +291,7 @@ class YRPStockEntry(Document):
 			for fn in dim_fields:
 				base[fn] = row.get(fn)
 
-			if self.purpose == "Material Issue":
+			if self.purpose in ISSUE_PURPOSES:
 				entries.append(
 					{
 						**base,
@@ -356,16 +361,6 @@ class YRPStockEntry(Document):
 						"_transfer_role": "incoming",
 					}
 				)
-			elif self.purpose == "Material Consumed":
-				entries.append(
-					{
-						**base,
-						"warehouse": self.from_warehouse,
-						"qty": -row.stock_qty,
-						"rate": 0,
-						"outgoing_rate": row.rate or 0,
-					}
-				)
 			elif self.purpose == "DC Completion":
 				if not transit_warehouse:
 					frappe.throw(
@@ -419,6 +414,8 @@ class YRPStockEntry(Document):
 						"_transfer_role": "incoming",
 					}
 				)
+			else:
+				frappe.throw(_("Stock Entry purpose {0} has no stock ledger rule.").format(self.purpose))
 
 		if cancel:
 			# Reverse: flip qty and mark cancelled

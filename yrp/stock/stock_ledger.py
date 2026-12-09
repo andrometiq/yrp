@@ -799,6 +799,34 @@ def make_sl_entries(
 	return transfer_rates
 
 
+def validate_ledger_reversal(voucher_type, voucher_no, sl_entries):
+	"""Fail unless the cancel entries reverse exactly the voucher's live stock ledger quantity."""
+	live_qty = frappe.db.sql(
+		"SELECT COALESCE(SUM(qty), 0) FROM `tabYRP Stock Ledger Entry` "
+		"WHERE voucher_type=%s AND voucher_no=%s AND is_cancelled=0",
+		(voucher_type, voucher_no),
+	)[0][0]
+	reversal_qty = sum(flt(row["qty"]) for row in sl_entries)
+	if flt(flt(live_qty) + reversal_qty, 6):
+		frappe.throw(
+			_("Cancelling {0} {1} would return qty {2}, but its stock ledger holds qty {3}.").format(
+				voucher_type, voucher_no, reversal_qty, flt(live_qty)
+			)
+		)
+
+
+def validate_ledger_reversed(voucher_type, voucher_no):
+	"""Fail when a cancelled voucher still has live Stock Ledger Entries."""
+	if frappe.db.exists(
+		"YRP Stock Ledger Entry", {"voucher_type": voucher_type, "voucher_no": voucher_no, "is_cancelled": 0}
+	):
+		frappe.throw(
+			_("{0} {1} still has live stock ledger entries after cancel; its stock was not returned.").format(
+				voucher_type, voucher_no
+			)
+		)
+
+
 def _set_voucher_cancelled(sl_entry):
 	"""Mark all existing SLEs for this voucher as cancelled."""
 	frappe.db.sql(
