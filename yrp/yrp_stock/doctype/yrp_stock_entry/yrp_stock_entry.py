@@ -198,10 +198,12 @@ class YRPStockEntry(Document):
 		)
 
 	def on_cancel(self):
-		from yrp.stock.stock_ledger import make_sl_entries
+		from yrp.stock.stock_ledger import make_sl_entries, validate_ledger_reversal, validate_ledger_reversed
 
 		sl_entries = self.get_sl_entries(cancel=True)
+		validate_ledger_reversal(self.doctype, self.name, sl_entries)
 		make_sl_entries(sl_entries, cancel=True)
+		validate_ledger_reversed(self.doctype, self.name)
 		self.update_transferred_qty()
 		self.update_dc_completion(cancel=True)
 		self.update_grn_completion(cancel=True)

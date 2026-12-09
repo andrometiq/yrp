@@ -387,6 +387,24 @@ class TestStockEntry(FrappeTestCase):
 		with self.assertRaisesRegex(frappe.ValidationError, "Unknown Purpose has no stock ledger rule"):
 			se.get_sl_entries()
 
+	def test_cancel_that_does_not_return_the_stock_fails(self):
+		se = _make_se("Material Issue", from_wh=WH_FROM, qty=7)
+		se.insert(ignore_permissions=True)
+		se.submit()
+		frappe.db.savepoint("unreturned_stock")
+
+		with (
+			patch.object(type(se), "get_sl_entries", return_value=[]),
+			self.assertRaisesRegex(frappe.ValidationError, "would return qty 0, but its stock ledger holds qty -7"),
+		):
+			frappe.get_doc("YRP Stock Entry", se.name).cancel()
+		frappe.db.rollback(save_point="unreturned_stock")
+		with (
+			patch("yrp.stock.stock_ledger.make_sl_entries"),
+			self.assertRaisesRegex(frappe.ValidationError, "still has live stock ledger entries"),
+		):
+			frappe.get_doc("YRP Stock Entry", se.name).cancel()
+
 
 class TestMaterialReceiptZeroQuantityCells(FrappeTestCase):
 	def test_zero_quantity_cells_without_rate_create_no_rows(self):
