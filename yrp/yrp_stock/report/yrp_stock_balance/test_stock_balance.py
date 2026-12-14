@@ -451,6 +451,81 @@ class TestStockBalanceFilters(IntegrationTestCase):
 					self.assertEqual([slot["qty"] for slot in rows[0]["inward_date_breakdown"]], [3, 3])
 
 
+class TestStockBalanceLastOutward(IntegrationTestCase):
+	def setUp(self):
+		company = frappe.get_all("Company", pluck="name", limit=1)[0]
+		name = f"Balance Outward {frappe.generate_hash(length=8)}"
+		self.warehouse = (
+			frappe.get_doc({"doctype": "Warehouse", "warehouse_name": name, "company": company})
+			.insert(ignore_permissions=True)
+			.name
+		)
+		self.item = _physical_items()[0]
+
+	def add_entry(self, offset, posting_time, qty, creation=None):
+		posting_date = frappe.utils.add_days(today(), offset)
+		doc = frappe.get_doc(
+			{
+				"doctype": "YRP Stock Ledger Entry",
+				"item": self.item,
+				"warehouse": self.warehouse,
+				"posting_date": posting_date,
+				"posting_time": posting_time,
+				"posting_datetime": f"{posting_date} {posting_time}",
+				"qty": qty,
+				"qty_after_transaction": 0,
+				"voucher_type": "YRP Stock Entry",
+				"voucher_no": frappe.generate_hash(length=10),
+				"docstatus": 1,
+				**_dimension_values(),
+			}
+		)
+		if creation:
+			doc.creation = creation
+		doc.db_insert()
+
+	def last_outward(self, to_offset=0):
+		_columns, rows = execute(
+			{
+				"from_date": frappe.utils.add_days(today(), -30),
+				"to_date": frappe.utils.add_days(today(), to_offset),
+				"warehouse": self.warehouse,
+			}
+		)
+		self.assertEqual(len(rows), 1)
+		return rows[0]["last_outward"]
+
+	def test_column_follows_out_value(self):
+		fieldnames = [column["fieldname"] for column in get_columns(frappe._dict(), [])]
+		self.assertEqual(fieldnames[fieldnames.index("out_val") + 1], "last_outward")
+
+	def test_latest_outward_wins_and_inward_is_ignored(self):
+		self.add_entry(-5, "01:00:00", 100)
+		self.add_entry(-4, "01:00:00", -7)
+		self.add_entry(-2, "09:00:00", -3)
+		self.add_entry(-2, "08:00:00", -5)
+		self.add_entry(-1, "01:00:00", 20)
+		expected = f"3 · {frappe.utils.getdate(frappe.utils.add_days(today(), -2)).strftime('%d-%m-%Y')}"
+		self.assertEqual(self.last_outward(), expected)
+
+	def test_same_time_outward_uses_latest_creation(self):
+		self.add_entry(-5, "01:00:00", 100)
+		self.add_entry(-2, "08:00:00", -4, creation="2026-01-01 10:00:00")
+		self.add_entry(-2, "08:00:00", -2.5, creation="2026-01-01 09:00:00")
+		self.assertTrue(self.last_outward().startswith("4 · "))
+
+	def test_outward_after_to_date_is_ignored(self):
+		self.add_entry(-5, "01:00:00", 100)
+		self.add_entry(-4, "01:00:00", -7)
+		self.add_entry(-1, "01:00:00", -2)
+		expected = f"7 · {frappe.utils.getdate(frappe.utils.add_days(today(), -4)).strftime('%d-%m-%Y')}"
+		self.assertEqual(self.last_outward(to_offset=-2), expected)
+
+	def test_no_outward_is_empty(self):
+		self.add_entry(-5, "01:00:00", 100)
+		self.assertEqual(self.last_outward(), "")
+
+
 class TestStockBalanceItemPermissions(IntegrationTestCase):
 	def setUp(self):
 		frappe.set_user("Administrator")

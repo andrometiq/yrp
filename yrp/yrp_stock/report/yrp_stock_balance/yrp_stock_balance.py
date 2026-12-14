@@ -80,7 +80,8 @@ def execute(filters=None):
 		# An explicit selection that resolves to nothing must never mean all items.
 		return columns, []
 	sle = get_stock_ledger_entries(filters, items, dim_fields)
-	iwb_map = get_item_warehouse_map(filters, sle, dim_fields)
+	last_outward = {}
+	iwb_map = get_item_warehouse_map(filters, track_last_outward(sle, dim_fields, last_outward), dim_fields)
 
 	if not iwb_map:
 		return columns, []
@@ -111,6 +112,7 @@ def execute(filters=None):
 		row["warehouse_name"] = warehouse_map.get(row["warehouse"], row["warehouse"])
 		row.update(item_map[item])
 		row.update(qty_dict)
+		row["last_outward"] = last_outward.get(group_key, "")
 		fifo_queue = item_wise_fifo_queue.get(group_key, {}).get("fifo_queue", [])
 
 		if filters.get("show_inward_date_split"):
@@ -131,6 +133,22 @@ def execute(filters=None):
 		data.append(row)
 
 	return columns, data
+
+
+def track_last_outward(sle, dim_fields, last_outward):
+	"""Pass ledger rows through, recording the latest negative movement per group as "qty · DD-MM-YYYY"."""
+	for entry in sle:
+		qty = flt(entry.get("qty"))
+		if qty < 0:
+			group_key = (
+				entry.get("item"),
+				entry.get("warehouse"),
+				*[entry.get(fn) or "" for fn in dim_fields],
+			)
+			last_outward[group_key] = (
+				f"{abs(qty):g} · {getdate(entry.get('posting_date')).strftime('%d-%m-%Y')}"
+			)
+		yield entry
 
 
 def get_inward_date_breakdown(fifo_queue):
@@ -223,6 +241,7 @@ def get_columns(filters, dims):
 			{"label": _("In Value"), "fieldname": "in_val", "fieldtype": "Currency", "width": 80},
 			{"label": _("Out Qty"), "fieldname": "out_qty", "fieldtype": "Float", "width": 80},
 			{"label": _("Out Value"), "fieldname": "out_val", "fieldtype": "Currency", "width": 80},
+			{"label": _("Last Outward"), "fieldname": "last_outward", "fieldtype": "Data", "width": 140},
 			{"label": _("Valuation Rate"), "fieldname": "val_rate", "fieldtype": "Currency", "width": 100},
 		]
 	)
