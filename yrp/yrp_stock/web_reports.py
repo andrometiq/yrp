@@ -20,6 +20,7 @@ STATIC_COLUMNS = {
 	"in_val": "In Value",
 	"out_qty": "Out Qty",
 	"out_val": "Out Value",
+	"last_outward": "Last Outward",
 	"val_rate": "Valuation Rate",
 	"inward_split": "Inward Date Split",
 	"average_age": "Average Age",
