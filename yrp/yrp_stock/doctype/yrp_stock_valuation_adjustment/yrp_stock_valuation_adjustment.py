@@ -1170,6 +1170,8 @@ def _propagate_outgoing_difference(entry, outgoing_sle, difference):
 				_("Production links for consumption SLE {0} have no allocation weight.").format(outgoing_sle)
 			)
 		assigned = 0.0
+		propagated = 0.0
+		terminal = 0.0
 		for index, link in enumerate(links):
 			share = (
 				flt(difference) - assigned
@@ -1177,6 +1179,9 @@ def _propagate_outgoing_difference(entry, outgoing_sle, difference):
 				else flt(difference) * flt(link.allocation_weight) / weights
 			)
 			assigned += share
+			if _target_in_ancestry(entry.name, link.output_receipt_sle):
+				terminal += share
+				continue
 			_queue_propagation_entry(
 				adjustment=entry.adjustment,
 				entry_type="Production",
@@ -1186,7 +1191,8 @@ def _propagate_outgoing_difference(entry, outgoing_sle, difference):
 				difference=share,
 				idempotency_seed=f"production:{entry.name}:{link.name}",
 			)
-		return {"propagated": flt(difference), "terminal": 0.0}
+			propagated += share
+		return {"propagated": flt(propagated), "terminal": flt(terminal)}
 
 	paired = frappe.db.get_value("YRP Stock Ledger Entry", outgoing_sle, "paired_stock_ledger_entry")
 	if paired:
@@ -1194,6 +1200,8 @@ def _propagate_outgoing_difference(entry, outgoing_sle, difference):
 			"YRP Stock Ledger Entry", paired, ["qty", "is_cancelled"], as_dict=True
 		)
 		if paired_row and not paired_row.is_cancelled and flt(paired_row.qty) > 0:
+			if _target_in_ancestry(entry.name, paired):
+				return {"propagated": 0.0, "terminal": flt(difference)}
 			_queue_propagation_entry(
 				adjustment=entry.adjustment,
 				entry_type="Transfer",
