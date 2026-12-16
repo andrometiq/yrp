@@ -8,12 +8,14 @@ from yrp.stock.dimensions import get_mandatory_dimensions
 from yrp.stock.utils import get_stock_balance
 from yrp.yrp.doctype.yrp_item.yrp_item import get_parent_item
 from yrp.yrp_stock.doctype.yrp_stock_valuation_adjustment.yrp_stock_valuation_adjustment import (
+	_queue_propagation_entry,
 	create_adjustment,
 	create_reversal,
 	enqueue_adjustment,
 	is_stock_adjustment_enabled,
 	process_adjustment,
 	register_production_links,
+	retry_adjustment,
 )
 
 
@@ -1054,3 +1056,370 @@ class TestStockValuationAdjustment(FrappeTestCase):
 		self.assertEqual(parent.status, "Completed")
 		self.assertAlmostEqual(flt(parent.propagated_stock_difference), 10)
 		self.assertAlmostEqual(flt(parent.terminal_difference), 0)
+
+	def test_production_link_back_to_ancestor_is_terminal_and_sibling_still_propagates(self):
+		origin_warehouse = _warehouse("Cycle Origin")
+		loop_warehouse = _warehouse("Cycle Loop")
+		sibling_warehouse = _warehouse("Cycle Sibling")
+		origin = _stock_entry(
+			self.item,
+			self.uom,
+			self.dimensions,
+			"Material Receipt",
+			10,
+			10,
+			to_warehouse=origin_warehouse,
+			posting_time="11:00:00",
+		)
+		transfer = _stock_entry(
+			self.item,
+			self.uom,
+			self.dimensions,
+			"Send to Warehouse",
+			10,
+			0,
+			from_warehouse=origin_warehouse,
+			to_warehouse=loop_warehouse,
+			posting_time="11:01:00",
+		)
+		consumption = _stock_entry(
+			self.item,
+			self.uom,
+			self.dimensions,
+			"Material Issue",
+			10,
+			0,
+			from_warehouse=loop_warehouse,
+			posting_time="11:02:00",
+		)
+		sibling_output = _stock_entry(
+			self.item,
+			self.uom,
+			self.dimensions,
+			"Material Receipt",
+			6,
+			20,
+			to_warehouse=sibling_warehouse,
+			posting_time="11:03:00",
+		)
+		origin_sle = frappe.db.get_value(
+			"YRP Stock Ledger Entry",
+			{"voucher_no": origin.name, "qty": [">", 0], "is_cancelled": 0},
+			"name",
+		)
+		transfer_in_sle = frappe.db.get_value(
+			"YRP Stock Ledger Entry",
+			{"voucher_no": transfer.name, "qty": [">", 0], "is_cancelled": 0},
+			"name",
+		)
+		consumption_sle = frappe.db.get_value(
+			"YRP Stock Ledger Entry",
+			{"voucher_no": consumption.name, "qty": ["<", 0], "is_cancelled": 0},
+			"name",
+		)
+		sibling_sle = frappe.db.get_value(
+			"YRP Stock Ledger Entry",
+			{"voucher_no": sibling_output.name, "qty": [">", 0], "is_cancelled": 0},
+			"name",
+		)
+		register_production_links(
+			consumption.doctype,
+			consumption.name,
+			[
+				{
+					"consumption_sle": consumption_sle,
+					"output_receipt_sle": origin_sle,
+					"source_row": f"{consumption.items[0].name}:ancestor",
+					"input_quantity": 4,
+					"allocation_weight": 4,
+					"stock_dimensions": frappe.as_json(self.dimensions),
+				},
+				{
+					"consumption_sle": consumption_sle,
+					"output_receipt_sle": sibling_sle,
+					"source_row": f"{consumption.items[0].name}:sibling",
+					"input_quantity": 6,
+					"allocation_weight": 6,
+					"stock_dimensions": frappe.as_json(self.dimensions),
+				},
+			],
+		)
+
+		adjustment, _sle_name = self._adjust(origin, 10)
+		parent = frappe.db.get_value(
+			"YRP Stock Valuation Adjustment",
+			adjustment,
+			["status", "propagated_stock_difference", "terminal_difference"],
+			as_dict=True,
+		)
+		self.assertEqual(parent.status, "Completed")
+		self.assertAlmostEqual(flt(parent.propagated_stock_difference), 6)
+		self.assertAlmostEqual(flt(parent.terminal_difference), 4)
+		self.assertAlmostEqual(
+			flt(frappe.db.get_value("YRP Stock Ledger Entry", origin_sle, "valuation_adjustment_value")),
+			10,
+		)
+		self.assertAlmostEqual(
+			flt(
+				frappe.db.get_value(
+					"YRP Stock Ledger Entry", transfer_in_sle, "valuation_adjustment_value"
+				)
+			),
+			10,
+		)
+		self.assertAlmostEqual(
+			flt(frappe.db.get_value("YRP Stock Ledger Entry", sibling_sle, "valuation_adjustment_value")),
+			6,
+		)
+
+		entries = frappe.get_all(
+			"YRP Stock Valuation Propagation Entry",
+			filters={"adjustment": adjustment},
+			fields=["name", "target_sle", "status", "terminal_difference"],
+			order_by="creation asc, name asc",
+		)
+		self.assertEqual([row.target_sle for row in entries], [origin_sle, transfer_in_sle, sibling_sle])
+		self.assertTrue(all(row.status == "Applied" for row in entries))
+		self.assertAlmostEqual(flt(entries[1].terminal_difference), 4)
+
+		# Running process_adjustment again must be a no-op (idempotent).
+		process_adjustment(adjustment)
+		self.assertAlmostEqual(
+			flt(frappe.db.get_value("YRP Stock Ledger Entry", origin_sle, "valuation_adjustment_value")),
+			10,
+		)
+		self.assertAlmostEqual(
+			flt(frappe.db.get_value("YRP Stock Ledger Entry", sibling_sle, "valuation_adjustment_value")),
+			6,
+		)
+		self.assertEqual(
+			frappe.db.get_value("YRP Stock Valuation Adjustment", adjustment, "status"),
+			"Completed",
+		)
+
+		# Direct queueing of a cycle must still fail loudly.
+		with self.assertRaisesRegex(frappe.ValidationError, "Valuation lineage cycle detected"):
+			_queue_propagation_entry(
+				adjustment=adjustment,
+				entry_type="Production",
+				parent_entry=entries[1].name,
+				source_sle=consumption_sle,
+				target_sle=origin_sle,
+				difference=4,
+				idempotency_seed=f"direct-cycle:{entries[1].name}",
+			)
+
+	def test_transfer_pair_back_to_ancestor_is_terminal(self):
+		origin_warehouse = _warehouse("Transfer Cycle Origin")
+		loop_warehouse = _warehouse("Transfer Cycle Loop")
+		origin = _stock_entry(
+			self.item,
+			self.uom,
+			self.dimensions,
+			"Material Receipt",
+			10,
+			10,
+			to_warehouse=origin_warehouse,
+			posting_time="11:10:00",
+		)
+		transfer = _stock_entry(
+			self.item,
+			self.uom,
+			self.dimensions,
+			"Send to Warehouse",
+			10,
+			0,
+			from_warehouse=origin_warehouse,
+			to_warehouse=loop_warehouse,
+			posting_time="11:11:00",
+		)
+		late_consumption = _stock_entry(
+			self.item,
+			self.uom,
+			self.dimensions,
+			"Material Issue",
+			10,
+			0,
+			from_warehouse=loop_warehouse,
+			posting_time="11:12:00",
+		)
+		origin_sle = frappe.db.get_value(
+			"YRP Stock Ledger Entry",
+			{"voucher_no": origin.name, "qty": [">", 0], "is_cancelled": 0},
+			"name",
+		)
+		transfer_in_sle = frappe.db.get_value(
+			"YRP Stock Ledger Entry",
+			{"voucher_no": transfer.name, "qty": [">", 0], "is_cancelled": 0},
+			"name",
+		)
+		consumption_sle = frappe.db.get_value(
+			"YRP Stock Ledger Entry",
+			{"voucher_no": late_consumption.name, "qty": ["<", 0], "is_cancelled": 0},
+			"name",
+		)
+		register_production_links(
+			late_consumption.doctype,
+			late_consumption.name,
+			[
+				{
+					"consumption_sle": consumption_sle,
+					"output_receipt_sle": origin_sle,
+					"source_row": late_consumption.items[0].name,
+					"input_quantity": 10,
+					"allocation_weight": 10,
+					"stock_dimensions": frappe.as_json(self.dimensions),
+				}
+			],
+		)
+
+		adjustment, _sle_name = self._adjust(transfer, 10)
+		parent = frappe.db.get_value(
+			"YRP Stock Valuation Adjustment",
+			adjustment,
+			["status", "propagated_stock_difference", "terminal_difference"],
+			as_dict=True,
+		)
+		self.assertEqual(parent.status, "Completed")
+		self.assertAlmostEqual(flt(parent.propagated_stock_difference), 0)
+		self.assertAlmostEqual(flt(parent.terminal_difference), 10)
+		self.assertAlmostEqual(
+			flt(
+				frappe.db.get_value(
+					"YRP Stock Ledger Entry", transfer_in_sle, "valuation_adjustment_value"
+				)
+			),
+			10,
+		)
+		self.assertAlmostEqual(
+			flt(frappe.db.get_value("YRP Stock Ledger Entry", origin_sle, "valuation_adjustment_value")),
+			10,
+		)
+
+	def test_apply_failed_adjustment_retries_from_pending_entry(self):
+		origin_warehouse = _warehouse("Retry Origin")
+		loop_warehouse = _warehouse("Retry Loop")
+		sibling_warehouse = _warehouse("Retry Sibling")
+		origin = _stock_entry(
+			self.item,
+			self.uom,
+			self.dimensions,
+			"Material Receipt",
+			10,
+			10,
+			to_warehouse=origin_warehouse,
+			posting_time="11:20:00",
+		)
+		transfer = _stock_entry(
+			self.item,
+			self.uom,
+			self.dimensions,
+			"Send to Warehouse",
+			10,
+			0,
+			from_warehouse=origin_warehouse,
+			to_warehouse=loop_warehouse,
+			posting_time="11:21:00",
+		)
+		consumption = _stock_entry(
+			self.item,
+			self.uom,
+			self.dimensions,
+			"Material Issue",
+			10,
+			0,
+			from_warehouse=loop_warehouse,
+			posting_time="11:22:00",
+		)
+		sibling_output = _stock_entry(
+			self.item,
+			self.uom,
+			self.dimensions,
+			"Material Receipt",
+			6,
+			20,
+			to_warehouse=sibling_warehouse,
+			posting_time="11:23:00",
+		)
+		origin_sle = frappe.db.get_value(
+			"YRP Stock Ledger Entry",
+			{"voucher_no": origin.name, "qty": [">", 0], "is_cancelled": 0},
+			"name",
+		)
+		consumption_sle = frappe.db.get_value(
+			"YRP Stock Ledger Entry",
+			{"voucher_no": consumption.name, "qty": ["<", 0], "is_cancelled": 0},
+			"name",
+		)
+		sibling_sle = frappe.db.get_value(
+			"YRP Stock Ledger Entry",
+			{"voucher_no": sibling_output.name, "qty": [">", 0], "is_cancelled": 0},
+			"name",
+		)
+		register_production_links(
+			consumption.doctype,
+			consumption.name,
+			[
+				{
+					"consumption_sle": consumption_sle,
+					"output_receipt_sle": origin_sle,
+					"source_row": f"{consumption.items[0].name}:ancestor",
+					"input_quantity": 4,
+					"allocation_weight": 4,
+					"stock_dimensions": frappe.as_json(self.dimensions),
+				},
+				{
+					"consumption_sle": consumption_sle,
+					"output_receipt_sle": sibling_sle,
+					"source_row": f"{consumption.items[0].name}:sibling",
+					"input_quantity": 6,
+					"allocation_weight": 6,
+					"stock_dimensions": frappe.as_json(self.dimensions),
+				},
+			],
+		)
+
+		adjustment, _sle_name = self._adjust(origin, 10, apply=False)
+		# Apply only the first entry (chunk_size=1), then mark parent Apply Failed
+		# at max automatic retries to reproduce a stuck production adjustment.
+		with patch.dict(frappe.conf, {"stock_valuation_chunk_size": 1}):
+			process_adjustment(adjustment)
+		frappe.db.set_value(
+			"YRP Stock Valuation Adjustment",
+			adjustment,
+			{
+				"status": "Apply Failed",
+				"retry_count": 3,
+				"error_log": "Valuation lineage cycle detected",
+			},
+			update_modified=False,
+		)
+
+		with patch(
+			"yrp.yrp_stock.doctype.yrp_stock_valuation_adjustment.yrp_stock_valuation_adjustment.enqueue_adjustment"
+		) as enqueue:
+			retry_adjustment(adjustment)
+		enqueue.assert_called_once_with(adjustment, retry=True)
+		self.assertEqual(
+			frappe.db.get_value("YRP Stock Valuation Adjustment", adjustment, "status"),
+			"Queued",
+		)
+
+		process_adjustment(adjustment)
+		parent = frappe.db.get_value(
+			"YRP Stock Valuation Adjustment",
+			adjustment,
+			["status", "propagated_stock_difference", "terminal_difference"],
+			as_dict=True,
+		)
+		self.assertEqual(parent.status, "Completed")
+		self.assertAlmostEqual(flt(parent.propagated_stock_difference), 6)
+		self.assertAlmostEqual(flt(parent.terminal_difference), 4)
+		self.assertAlmostEqual(
+			flt(frappe.db.get_value("YRP Stock Ledger Entry", origin_sle, "valuation_adjustment_value")),
+			10,
+		)
+		self.assertAlmostEqual(
+			flt(frappe.db.get_value("YRP Stock Ledger Entry", sibling_sle, "valuation_adjustment_value")),
+			6,
+		)
