@@ -62,9 +62,16 @@ def protected(doctype):
 
 
 def _references(doctype, user):
-	"""Build a subquery from current membership, never from a cached list of IDs."""
-	from yrp.yrp_partner.customer_access import _source_references
-	return _source_references(doctype, user)
+	"""Build a subquery from current membership, never from a cached list of IDs.
+
+	An agent also reads the active Sales Persons of the Sales Partners he is a member of."""
+	from yrp.yrp_partner.customer_access import _source_references, source_is_active
+	query = _source_references(doctype, user)
+	if doctype != "Sales Person":
+		return query
+	partners = _source_references("Sales Partner", user)
+	return f"""{query} UNION SELECT person.name FROM `tabSales Person` person
+		WHERE person.yrp_sales_partner IN ({partners}) AND {source_is_active("Sales Person", "person")}"""
 
 
 def _processing_account_condition(customers, table):
