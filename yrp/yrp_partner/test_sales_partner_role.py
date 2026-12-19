@@ -140,3 +140,31 @@ class TestSalesPartnerRole(unittest.TestCase):
 		for bypass in (False, True):
 			with self.subTest(bypass=bypass), self.assertRaises(frappe.PermissionError):
 				self.order().insert(ignore_permissions=bypass)
+
+	def make_sales_person(self, partner, enabled=1):
+		return frappe.get_doc(
+			{
+				"doctype": "Sales Person",
+				"sales_person_name": self.label("ZZ Agent Rep " + frappe.generate_hash(length=6)),
+				"parent_sales_person": "Sales Team",
+				"is_group": 0,
+				"enabled": enabled,
+				"yrp_sales_partner": partner,
+			}
+		).insert()
+
+	def test_agent_reads_sales_persons_of_his_sales_partners(self):
+		other_partner = sales_partner(self.customer.territory)
+		own = self.make_sales_person(self.partner.name)
+		disabled = self.make_sales_person(self.partner.name, enabled=0)
+		foreign = self.make_sales_person(other_partner.name)
+		frappe.set_user(self.user.name)
+		visible = set(frappe.get_list("Sales Person", pluck="name", limit_page_length=0))
+		self.assertIn(own.name, visible)
+		self.assertNotIn(disabled.name, visible)
+		self.assertNotIn(foreign.name, visible)
+		self.assertFalse(frappe.has_permission("Sales Person", "write", own))
+		frappe.set_user("Administrator")
+		set_member(self.user.name, "Sales Partner", self.partner.name, member=False)
+		frappe.set_user(self.user.name)
+		self.assertNotIn(own.name, frappe.get_list("Sales Person", pluck="name", limit_page_length=0))
