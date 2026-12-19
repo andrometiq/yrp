@@ -53,7 +53,9 @@ PORTAL_REPORTS = {
 	"Accounts Survey": "GL Entry",
 	"Sales Comparison": "Sales Invoice",
 }
-PORTAL_REPORT_ROLES = {"YRP Sales Partner"}
+PORTAL_REPORT_ROLES = {"YRP Sales Partner", "YRP ASM"}
+# Portal reports only an Area Sales Manager runs.
+ASM_REPORTS = {"Order Survey": "YRP Sales Order"}
 # Visit reports read permission-checked YRP Visit lists; the Report's own roles
 # (YRP Sales Partner, YRP Sales Person) decide access.
 SALES_REP_REPORTS = {
@@ -67,6 +69,7 @@ CUSTOMER_REPORTS = {
 	"YRP Retail Demand": "YRP Retail Order",
 	"YRP Retail Summary Allocation": "YRP Retail Order Summary",
 	**PORTAL_REPORTS,
+	**ASM_REPORTS,
 	**SALES_REP_REPORTS,
 }
 _RETAIL_KINDS = {
@@ -75,7 +78,7 @@ _RETAIL_KINDS = {
 }
 # The partner portal and app run these through Frappe's Prepared Report.
 PREPARED_REPORTS = (
-	frozenset(PORTAL_REPORTS) | frozenset(SALES_REP_REPORTS) | frozenset(_RETAIL_KINDS) | {"General Ledger"}
+	frozenset(PORTAL_REPORTS) | frozenset(ASM_REPORTS) | frozenset(SALES_REP_REPORTS) | frozenset(_RETAIL_KINDS) | {"General Ledger"}
 )
 MAX_QUEUED_PREPARED_REPORTS = 3
 
@@ -338,7 +341,8 @@ class CustomerReportMixin:
 				or self.get("disabled") or self.get("snapshot_report")
 				or self.get("custom_report") or self.get("is_custom_report")
 				or self.get("custom_columns") or self.get("custom_filters")
-				or (self.name in PORTAL_REPORTS and not PORTAL_REPORT_ROLES & set(frappe.get_roles()))):
+				or (self.name in PORTAL_REPORTS and not PORTAL_REPORT_ROLES & set(frappe.get_roles()))
+				or (self.name in ASM_REPORTS and "YRP ASM" not in frappe.get_roles())):
 			return False
 		# Only this in-memory Report instance changes, never stored settings.
 		self.prepared_report = 0
@@ -361,7 +365,7 @@ class CustomerReportMixin:
 			return super().execute_module(filters)
 		if not self.is_permitted():
 			_deny()
-		if self.name in PORTAL_REPORTS or self.name in SALES_REP_REPORTS:
+		if self.name in PORTAL_REPORTS or self.name in ASM_REPORTS or self.name in SALES_REP_REPORTS:
 			return super().execute_module(portal_filters(filters))
 		return _project(self.name, _execute(self.name, scoped_filters(
 			filters, require_company=self.name not in _RETAIL_KINDS,
