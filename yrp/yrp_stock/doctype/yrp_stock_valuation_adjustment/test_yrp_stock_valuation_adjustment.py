@@ -418,15 +418,27 @@ class TestStockValuationAdjustment(FrappeTestCase):
 			frappe.db.get_value("YRP Stock Valuation Adjustment", adjustment, "status"),
 			"Queued",
 		)
-		frappe.db.savepoint("before_active_valuation_cancel")
-		with self.assertRaisesRegex(frappe.ValidationError, "unfinished Stock Valuation Adjustment"):
+		# Cancelling while an adjustment is still Queued succeeds immediately;
+		# running the queued adjustment settles the cancelled target cleanly without error.
+		with patch(
+			"yrp.yrp_stock.doctype.yrp_stock_valuation_adjustment.yrp_stock_valuation_adjustment.enqueue_adjustment"
+		):
 			receipt.cancel()
-		# The request boundary rolls the failed cancellation back. Reproduce that
-		# boundary explicitly because this test intentionally catches the exception.
-		frappe.db.rollback(save_point="before_active_valuation_cancel")
 		self.assertEqual(
 			frappe.db.get_value(receipt.doctype, receipt.name, "docstatus"),
-			1,
+			2,
+		)
+		process_adjustment(adjustment)
+		self.assertEqual(
+			frappe.db.get_value("YRP Stock Valuation Adjustment", adjustment, "status"),
+			"Completed",
+		)
+		self.assertEqual(
+			frappe.db.count(
+				"YRP Stock Valuation Propagation Entry",
+				{"adjustment": adjustment, "status": ["!=", "Applied"]},
+			),
+			0,
 		)
 
 	def test_closed_period_blocks_adjustment_and_reversal_before_enqueue(self):
@@ -816,20 +828,8 @@ class TestStockValuationAdjustment(FrappeTestCase):
 		self.assertAlmostEqual(flt(parent.propagated_stock_difference), 10)
 		self.assertAlmostEqual(flt(parent.terminal_difference), 0)
 
-		# Completed propagated value is immutable lineage until its signed
-		# reversal finishes. Cancellation must not strand the ₹5 overlay on a
-		# cancelled receipt or leave its production edge traversable.
-		frappe.db.savepoint("before_completed_lineage_cancel")
-		with self.assertRaisesRegex(frappe.ValidationError, "completed Stock Valuation Adjustment"):
-			output.cancel()
-		frappe.db.rollback(save_point="before_completed_lineage_cancel")
-		self.assertEqual(frappe.db.get_value(output.doctype, output.name, "docstatus"), 1)
-		self.assertEqual(frappe.db.get_value("YRP Stock Ledger Entry", output_sle, "is_cancelled"), 0)
-		self.assertEqual(
-			frappe.db.get_value("YRP Stock Valuation Production Link", link_name, "active"),
-			1,
-		)
-
+		# Reversing the adjustment removes the propagated overlay cleanly, and
+		# cancelling the output receipt is never blocked by a completed SVA.
 		reversal = create_reversal(receipt.doctype, receipt.name)[0]
 		process_adjustment(reversal)
 		self.assertEqual(

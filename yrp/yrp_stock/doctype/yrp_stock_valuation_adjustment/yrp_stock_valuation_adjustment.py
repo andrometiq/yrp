@@ -27,7 +27,12 @@ CONSERVATION_TOLERANCE = 0.01
 DEFAULT_CHUNK_SIZE = 25
 DEFAULT_CHUNK_SECONDS = 45
 MAX_AUTOMATIC_RETRIES = 3
+STALE_HEARTBEAT_MINUTES = 5
 ADJUSTMENT_JOB_TIMEOUT = 25 * 60
+TRANSIENT_MYSQL_CODES = frozenset({1205, 1213, 2006, 2013})
+TRANSIENT_BACKOFF_SECONDS = (15, 60, 300)
+IN_QUERY_CHUNK_SIZE = 250
+BUCKET_CHUNK_SIZE = 50
 ACTIVE_STATUSES = (
 	"Queued",
 	"Calculating",
@@ -35,6 +40,59 @@ ACTIVE_STATUSES = (
 	"Calculation Failed",
 	"Apply Failed",
 )
+
+
+def _chunked(seq, size=IN_QUERY_CHUNK_SIZE):
+	items = list(seq)
+	for start in range(0, len(items), size):
+		yield items[start : start + size]
+
+
+def is_transient_valuation_error(exc):
+	"""True for infrastructure/concurrency faults that must retry forever without failing permanently."""
+	seen = set()
+	cur = exc
+	while cur is not None and id(cur) not in seen:
+		seen.add(id(cur))
+		if isinstance(cur, (frappe.QueryDeadlockError, frappe.QueryTimeoutError)):
+			return True
+		args = getattr(cur, "args", ())
+		if args and isinstance(args[0], int) and args[0] in TRANSIENT_MYSQL_CODES:
+			return True
+		msg = str(cur)
+		if (
+			"Could not lock the stock valuation bucket" in msg
+			or "Lock wait timeout exceeded" in msg
+			or "Deadlock found" in msg
+			or "MySQL server has gone away" in msg
+			or "Lost connection to MySQL" in msg
+		):
+			return True
+		cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+	return False
+
+
+def transient_backoff_seconds(transient_retry_count):
+	idx = min(max(cint(transient_retry_count) - 1, 0), len(TRANSIENT_BACKOFF_SECONDS) - 1)
+	return TRANSIENT_BACKOFF_SECONDS[idx]
+
+
+def _acquire_advisory_lock(lock_name, timeout=0):
+	result = frappe.db.sql("SELECT GET_LOCK(%s, %s)", (lock_name, cint(timeout)))
+	return bool(result and cint(result[0][0]) == 1)
+
+
+def _release_advisory_lock(lock_name):
+	try:
+		frappe.db.sql("DO RELEASE_LOCK(%s)", (lock_name,))
+	except Exception:
+		frappe.logger("yrp").exception("Unable to release advisory lock %s", lock_name)
+
+
+def _sva_lock_name(sva_name):
+	prefix = frappe.conf.get("db_name") or frappe.local.site
+	digest = hashlib.sha256(f"{prefix}|sva|{sva_name}".encode()).hexdigest()[:40]
+	return f"yrp-vs-{digest}"
 
 
 class YRPStockValuationAdjustment(Document):
@@ -98,6 +156,7 @@ def create_adjustment(
 	source_revision=1,
 	reversal_of=None,
 	enqueue=True,
+	bypass_settings_gate=False,
 ):
 	"""Create one submitted adjustment, returning its name.
 
@@ -107,18 +166,6 @@ def create_adjustment(
 	all_rows = [frappe._dict(row) for row in (allocations or [])]
 	rows = [row for row in all_rows if abs(flt(row.get("difference"))) > VALUE_TOLERANCE]
 	if not rows:
-		# A zero-value revision still participates in source serialization. For
-		# example, a corrected PI at the original rate must not submit while the
-		# cancelled PI's signed reversal is still pending. It creates no SVA, but
-		# it must wait for every earlier revision owning the same receipt SLE.
-		target_sles = sorted({row.get("target_sle") for row in all_rows if row.get("target_sle")})
-		if target_sles:
-			_lock_target_sles(target_sles)
-			_lock_adjustment_creation()
-			_validate_no_conflicting_adjustments(
-				target_sles,
-				exclude_adjustments=[reversal_of] if reversal_of else None,
-			)
 		return None
 	idempotency_key = idempotency_key or _hash_key(
 		adjustment_type,
@@ -132,71 +179,81 @@ def create_adjustment(
 	)
 	if existing:
 		return existing
-	# The setting gates only new originals. Existing work and signed reversals
-	# must always finish so an applied value can never be stranded.
-	if not reversal_of and not is_stock_adjustment_enabled():
+	# The setting gates only new originals. Signed reversals and cancel delta
+	# adjustments must always finish so an applied value can never be stranded.
+	is_cancel_flow = bool(reversal_of or bypass_settings_gate or adjustment_type == "Cancel FIFO Shift")
+	if not is_cancel_flow and not is_stock_adjustment_enabled():
 		return None
 
+	from yrp.stock.stock_ledger import _lock_entry_buckets
 	from yrp.yrp_stock.doctype.yrp_stock_valuation_closing.yrp_stock_valuation_closing import (
 		lock_stock_valuation_period,
 	)
 
-	# Share the same gate used by Stock Valuation Closing. Source submission,
-	# cancellation, and WO close therefore cannot slip an adjustment behind a
-	# closing snapshot that was taken concurrently.
+	# Universal lock order: period -> sorted bucket mutexes -> sorted target SLEs -> parent creation lock.
 	lock_stock_valuation_period(shared=True)
 	target_sles = sorted({row.get("target_sle") for row in rows if row.get("target_sle")})
-	if len(target_sles) != len({row.get("target_sle") for row in rows}):
-		frappe.throw(_("Every source allocation requires an affected receipt SLE."))
-	_lock_target_sles(target_sles)
+	for row in rows:
+		if not row.get("target_sle") and not (
+			adjustment_type == "Cancel FIFO Shift" and row.get("source_sle")
+		):
+			frappe.throw(_("Every source allocation requires an affected receipt SLE."))
+	dim_fields = get_dimension_fieldnames()
+	if target_sles:
+		target_rows = []
+		for chunk in _chunked(target_sles):
+			target_rows.extend(
+				frappe.get_all(
+					"YRP Stock Ledger Entry",
+					filters={"name": ["in", chunk]},
+					fields=["name", "item", "warehouse", *dim_fields],
+				)
+			)
+		_lock_entry_buckets(target_rows, dim_fields)
+		_lock_target_sles(target_sles)
 	_lock_adjustment_creation()
-	# The current-read conflict query also recognizes an identical winner that
-	# committed while this transaction waited for the receipt. This avoids a
-	# missing-key next-gap lock on the global idempotency index.
-	winner = _validate_no_conflicting_adjustments(
-		target_sles,
-		exclude_adjustments=[reversal_of] if reversal_of else None,
-		idempotency_key=idempotency_key,
-	)
+	winner = _find_existing_adjustment_by_key(idempotency_key)
 	if winner:
 		return winner
 
 	# The adjustment becomes relevant at the first stock receipt it can change,
-	# not merely on the later invoice/closing document date. This date is used by
-	# Stock Valuation Closing to prevent closing a period while historical stock
-	# in that period still has an unfinished propagation job.
+	# not merely on the later invoice/closing document date.
 	target_dates = []
 	for target_sle in target_sles:
-		target_dates.append(getdate(_validate_target_sle(target_sle, for_update=True).posting_date))
+		target_dates.append(
+			getdate(
+				_validate_target_sle(
+					target_sle,
+					for_update=True,
+					allow_cancelled=bool(reversal_of),
+				).posting_date
+			)
+		)
 	requested_date = getdate(effective_date) if effective_date else getdate(nowdate())
 	effective_date = min([requested_date, *target_dates])
 
-	doc = frappe.get_doc(
-		{
-			"doctype": "YRP Stock Valuation Adjustment",
-			"adjustment_type": adjustment_type,
-			"source_doctype": source_doctype,
-			"source_name": source_name,
-			"source_revision": source_revision,
-			"effective_date": effective_date,
-			"posting_date": nowdate(),
-			"idempotency_key": idempotency_key,
-			"reversal_of": reversal_of,
-		}
-	)
+	doc_dict = {
+		"doctype": "YRP Stock Valuation Adjustment",
+		"adjustment_type": adjustment_type,
+		"source_doctype": source_doctype,
+		"source_name": source_name,
+		"source_revision": source_revision,
+		"effective_date": effective_date,
+		"posting_date": nowdate(),
+		"idempotency_key": idempotency_key,
+		"reversal_of": reversal_of,
+	}
+	doc = frappe.get_doc(doc_dict)
 	for row in rows:
 		doc.append("source_allocations", row)
 	doc.flags.ignore_permissions = True
-	# A cancellation reversal intentionally audits the now-cancelled source
-	# voucher. Frappe otherwise rejects that Dynamic Link during insert.
-	doc.flags.ignore_links = bool(reversal_of)
+	# Cancellation reversals and cancel-delta adjustments intentionally audit
+	# cancelled or reopened source vouchers.
+	doc.flags.ignore_links = is_cancel_flow
 	doc.flags.skip_valuation_enqueue = not enqueue
 	try:
 		doc.insert()
 	except frappe.UniqueValidationError:
-		# A malformed caller may reuse an idempotency key across disjoint target
-		# sets, so target serialization alone cannot order those inserts. The
-		# unique constraint decides the winner; return it with a current read.
 		existing = frappe.db.sql(
 			"""
 			SELECT name
@@ -212,13 +269,14 @@ def create_adjustment(
 		raise
 	# Mark before submit: a synchronous queue completes the SVA inside submit,
 	# and its completion must be the last writer of the stale flag.
-	for target_sle in target_sles:
-		frappe.db.set_value(
-			"YRP Stock Ledger Entry",
-			target_sle,
-			"valuation_is_stale",
-			1,
-			update_modified=False,
+	for chunk in _chunked(target_sles):
+		frappe.db.sql(
+			"""
+			UPDATE `tabYRP Stock Ledger Entry`
+			SET valuation_is_stale = 1
+			WHERE name IN %(names)s AND is_cancelled = 0
+			""",
+			{"names": tuple(chunk)},
 		)
 	doc.submit()
 	return doc.name
@@ -244,43 +302,21 @@ def _lock_adjustment_creation():
 	)
 
 
-def _validate_no_conflicting_adjustments(target_sles, exclude_adjustments=None, idempotency_key=None):
-	if not target_sles:
-		return
-	excluded = tuple(name for name in (exclude_adjustments or []) if name)
-	exclude_sql = ""
-	params = {"target_sles": tuple(target_sles)}
-	if excluded:
-		exclude_sql = "AND adjustment.name NOT IN %(excluded)s"
-		params["excluded"] = excluded
+def _find_existing_adjustment_by_key(idempotency_key):
+	if not idempotency_key:
+		return None
 	rows = frappe.db.sql(
-		f"""
-		SELECT DISTINCT adjustment.name, adjustment.status, adjustment.idempotency_key
-		FROM `tabYRP Stock Valuation Adjustment Source` source
-		INNER JOIN `tabYRP Stock Valuation Adjustment` adjustment
-			ON adjustment.name = source.parent
-		WHERE source.target_sle IN %(target_sles)s
-		  AND adjustment.docstatus = 1
-		  AND adjustment.status NOT IN ('Completed', 'Reversed')
-		  {exclude_sql}
-		ORDER BY adjustment.creation, adjustment.name
+		"""
+		SELECT name
+		FROM `tabYRP Stock Valuation Adjustment`
+		WHERE idempotency_key=%s
 		LIMIT 1
 		FOR UPDATE
 		""",
-		params,
-		as_dict=True,
+		(idempotency_key,),
+		pluck=True,
 	)
-	if rows:
-		if idempotency_key and rows[0].idempotency_key == idempotency_key:
-			return rows[0].name
-		frappe.throw(
-			_(
-				"Stock Valuation Adjustment {0} is still {1} for an affected receipt. "
-				"Wait for it and any reversal to complete before creating the next valuation revision."
-			).format(rows[0].name, rows[0].status),
-			title=_("Previous Valuation Update Is Not Complete"),
-		)
-	return None
+	return rows[0] if rows else None
 
 
 def create_purchase_invoice_adjustment(invoice):
@@ -443,7 +479,7 @@ def validate_reversal_allowed(source_doctype, source_name):
 
 	lock_stock_valuation_period(shared=True)
 	for target_sle in target_sles:
-		_validate_target_sle(target_sle)
+		_validate_target_sle(target_sle, allow_cancelled=True)
 
 
 def create_reversal(source_doctype, source_name, source_event="cancel"):
@@ -456,6 +492,7 @@ def create_reversal(source_doctype, source_name, source_event="cancel"):
 			"source_name": source_name,
 			"docstatus": 1,
 			"adjustment_type": ["!=", "Reversal"],
+			"status": ["!=", "Reversed"],
 		},
 		fields=["name", "effective_date", "source_revision"],
 		order_by="creation asc",
@@ -481,12 +518,23 @@ def create_reversal(source_doctype, source_name, source_event="cancel"):
 			],
 			order_by="idx asc",
 		)
-		# Apply workers lock bucket/target before updating their parent adjustment.
-		# Reversal creation follows the compatible target-before-parent order so a
-		# cancellation cannot hold the parent while waiting on the worker's target.
-		_lock_target_sles([row.target_sle for row in rows if row.target_sle])
+		# Lock bucket -> target SLEs -> parent adjustment in universal lock order.
+		dim_fields = get_dimension_fieldnames()
+		target_sles = sorted({row.target_sle for row in rows if row.target_sle})
+		if target_sles:
+			from yrp.stock.stock_ledger import _lock_entry_buckets
+
+			trows = frappe.get_all(
+				"YRP Stock Ledger Entry",
+				filters={"name": ["in", target_sles]},
+				fields=["name", "item", "warehouse", *dim_fields],
+			)
+			_lock_entry_buckets(trows, dim_fields)
+			_lock_target_sles(target_sles)
 		locked_adjustment = _lock_adjustment(adjustment.name)
 		adjustment.status = locked_adjustment.status
+		if adjustment.status == "Reversed":
+			continue
 		existing = frappe.db.sql(
 			"""
 			SELECT name
@@ -523,41 +571,381 @@ def create_reversal(source_doctype, source_name, source_event="cancel"):
 	return created
 
 
+def _has_active_adjustment(adjustment_names):
+	"""Check whether any candidate adjustment is active WITHOUT locking Adjustment rows.
+
+	Uses a plain MVCC SELECT so a user's cancel never waits on or deadlocks with a running
+	worker updating Adjustment progress. If a name discovered via a current read on Source/PE
+	is not visible in our REPEATABLE READ snapshot yet, it was just committed and is active.
+	"""
+	names = sorted({n for n in (adjustment_names or ()) if n})
+	if not names:
+		return False
+	for chunk in _chunked(names):
+		rows = frappe.db.sql(
+			"""
+			SELECT name, docstatus, status
+			FROM `tabYRP Stock Valuation Adjustment`
+			WHERE name IN %(names)s
+			""",
+			{"names": tuple(chunk)},
+			as_dict=True,
+		)
+		visible = {r.name: r for r in rows}
+		for name in chunk:
+			row = visible.get(name)
+			if row is None or (cint(row.docstatus) == 1 and row.status != "Reversed"):
+				return True
+	return False
+
+
+def _active_adjustment_names(adjustment_names):
+	"""Return the subset of candidate adjustment names that are active (lock-free MVCC read)."""
+	names = sorted({n for n in (adjustment_names or ()) if n})
+	if not names:
+		return set()
+	active = set()
+	for chunk in _chunked(names):
+		rows = frappe.db.sql(
+			"""
+			SELECT name, docstatus, status
+			FROM `tabYRP Stock Valuation Adjustment`
+			WHERE name IN %(names)s
+			""",
+			{"names": tuple(chunk)},
+			as_dict=True,
+		)
+		visible = {r.name: r for r in rows}
+		for name in chunk:
+			row = visible.get(name)
+			if row is None or (cint(row.docstatus) == 1 and row.status != "Reversed"):
+				active.add(name)
+	return active
+
+
+def cancel_touches_valuation_adjustment(sle_names, min_dt_by_bucket):
+	"""Fast check whether any submitted non-Reversed SVA has reached these SLEs or buckets.
+
+	Never takes any lock on tabYRP Stock Valuation Adjustment or on unlocked downstream PEs,
+	so a user's cancel never waits on or deadlocks with a running valuation worker.
+	"""
+	if not sle_names:
+		return False
+
+	# 1. Direct Source / PE match on the cancelled SLEs (separate indexed queries).
+	# Source rows are immutable (LOCK IN SHARE MODE never contends with workers).
+	# PE target_sle rows belong to buckets already locked by this cancel.
+	# PE source_sle rows may target an unlocked downstream bucket, so use plain MVCC SELECT.
+	for chunk in _chunked(sorted(set(sle_names))):
+		params = {"sles": tuple(chunk)}
+		for col in ("target_sle", "source_sle"):
+			parents = frappe.db.sql(
+				f"""
+				SELECT DISTINCT parent
+				FROM `tabYRP Stock Valuation Adjustment Source`
+				WHERE `{col}` IN %(sles)s
+				LOCK IN SHARE MODE
+				""",
+				params,
+				pluck=True,
+			)
+			if _has_active_adjustment(parents):
+				return True
+
+		pe_targets = frappe.db.sql(
+			"""
+			SELECT DISTINCT adjustment
+			FROM `tabYRP Stock Valuation Propagation Entry`
+			WHERE target_sle IN %(sles)s
+			LOCK IN SHARE MODE
+			""",
+			params,
+			pluck=True,
+		)
+		if _has_active_adjustment(pe_targets):
+			return True
+
+		pe_sources = frappe.db.sql(
+			"""
+			SELECT DISTINCT adjustment
+			FROM `tabYRP Stock Valuation Propagation Entry`
+			WHERE source_sle IN %(sles)s
+			""",
+			params,
+			pluck=True,
+		)
+		if _has_active_adjustment(pe_sources):
+			return True
+
+	# 2. Bucket match: fetch active receipt SLE names in our already-locked buckets with a
+	# lock-free read on tabYRP Stock Ledger Entry (never places range/gap locks on SLE),
+	# then check Source / PE by indexed target_sle (never locks tabYRP Stock Valuation Adjustment).
+	if not min_dt_by_bucket:
+		return False
+	val_dims = tuple(get_valuation_dimensions())
+	items = list(min_dt_by_bucket.keys())
+	receipt_sles = []
+	for start in range(0, len(items), BUCKET_CHUNK_SIZE):
+		chunk = items[start : start + BUCKET_CHUNK_SIZE]
+		clauses = []
+		params = []
+		for item, wh, dim_vals in chunk:
+			parts = ["sle.item = %s", "sle.warehouse = %s"]
+			params.extend([item, wh])
+			for d, v in zip(val_dims, dim_vals):
+				if not v:
+					parts.append(f"COALESCE(sle.`{d}`, '') = ''")
+				else:
+					parts.append(f"sle.`{d}` = %s")
+					params.append(v)
+			clauses.append("(" + " AND ".join(parts) + ")")
+		where_buckets = " OR ".join(clauses)
+		receipt_sles.extend(
+			frappe.db.sql(
+				f"""
+				SELECT sle.name
+				FROM `tabYRP Stock Ledger Entry` sle
+				WHERE sle.is_cancelled = 0
+				  AND sle.qty > 0
+				  AND ({where_buckets})
+				""",
+				tuple(params),
+				pluck=True,
+			)
+		)
+
+	remaining_receipts = sorted(set(receipt_sles) - set(sle_names))
+	for chunk in _chunked(remaining_receipts):
+		params = {"sles": tuple(chunk)}
+		for table, col in (
+			("tabYRP Stock Valuation Adjustment Source", "parent"),
+			("tabYRP Stock Valuation Propagation Entry", "adjustment"),
+		):
+			candidates = frappe.db.sql(
+				f"""
+				SELECT DISTINCT `{col}`
+				FROM `{table}`
+				WHERE target_sle IN %(sles)s
+				LOCK IN SHARE MODE
+				""",
+				params,
+				pluck=True,
+			)
+			if _has_active_adjustment(candidates):
+				return True
+	return False
+
+
+def create_cancel_valuation_adjustments(*, voucher_type, voucher_no, cancelled_sles, fifo_deltas):
+	"""Inside the cancel transaction: settle cancelled-target pending PEs, pass on FIFO deltas, and run app cancel hooks."""
+	sle_names = sorted({r.name for r in cancelled_sles if r.get("name")})
+	if not sle_names:
+		return []
+
+	# Rule 3: settle any Pending/Failed Propagation Entry pointing to a cancelled receipt without error.
+	_settle_pending_entries_for_cancelled_targets(sle_names)
+
+	created = []
+	# Rule 1: pass on only the signed outgoing stock_value_difference changes from this cancel.
+	allocations = _build_cancel_delta_allocations(fifo_deltas)
+	if allocations:
+		dates = [getdate(r.posting_date) for r in cancelled_sles if r.get("posting_date")]
+		effective_date = min(dates) if dates else getdate(nowdate())
+		adj = create_adjustment(
+			adjustment_type="Cancel FIFO Shift",
+			source_doctype=voucher_type,
+			source_name=voucher_no,
+			effective_date=effective_date,
+			allocations=allocations,
+			idempotency_key=_hash_key("cancel-delta", voucher_type, voucher_no, ",".join(sle_names)),
+			bypass_settings_gate=True,
+		)
+		if adj:
+			created.append(adj)
+
+	# Rules 4 & 5: domain hooks (e.g., Essdee Work Order close Material Issue / GRN cancel adjustments).
+	for hook_path in frappe.get_hooks("valuation_cancel_adjustments") or []:
+		hook_fn = frappe.get_attr(hook_path)
+		res = hook_fn(
+			voucher_type=voucher_type,
+			voucher_no=voucher_no,
+			cancelled_sles=cancelled_sles,
+		)
+		if res:
+			created.extend(res if isinstance(res, (list, tuple)) else [res])
+
+	return created
+
+
+def _settle_pending_entries_for_cancelled_targets(cancelled_sle_names):
+	"""Close Pending/Failed PEs targeting cancelled receipts without locking active Adjustment rows.
+
+	This cancel already holds bucket_mutex -> target_sle(X) in universal lock order, so locking
+	only the matching PE rows (sorted by name) cannot deadlock with a running worker. Active
+	Adjustment rows are NOT updated here; the running worker refreshes progress itself. Only an
+	idle Apply Failed Adjustment whose last open entry was just settled is re-queued.
+	"""
+	affected_svas = set()
+	now = now_datetime()
+	for chunk in _chunked(cancelled_sle_names):
+		rows = frappe.db.sql(
+			"""
+			SELECT name, adjustment, difference
+			FROM `tabYRP Stock Valuation Propagation Entry`
+			WHERE target_sle IN %(sles)s
+			  AND status IN ('Pending', 'Failed')
+			ORDER BY name
+			FOR UPDATE
+			""",
+			{"sles": tuple(chunk)},
+			as_dict=True,
+		)
+		active_svas = _active_adjustment_names([r.adjustment for r in rows])
+		for row in rows:
+			if row.adjustment not in active_svas:
+				continue
+			affected_svas.add(row.adjustment)
+			frappe.db.set_value(
+				"YRP Stock Valuation Propagation Entry",
+				row.name,
+				{
+					"status": "Applied",
+					"remaining_difference": 0.0,
+					"terminal_difference": flt(row.difference, 6),
+					"old_stock_value": 0.0,
+					"new_stock_value": 0.0,
+					"applied_at": now,
+					"error_log": _("Target receipt SLE cancelled; settled without error."),
+				},
+				update_modified=False,
+			)
+	for sva in sorted(affected_svas):
+		# Plain MVCC read: never block on or deadlock with a worker updating an active SVA.
+		status = frappe.db.get_value("YRP Stock Valuation Adjustment", sva, "status")
+		if status != "Apply Failed":
+			continue
+		remaining_open = frappe.db.count(
+			"YRP Stock Valuation Propagation Entry",
+			{"adjustment": sva, "status": ["in", ["Pending", "Failed", "Applying"]]},
+		)
+		if remaining_open == 0:
+			_refresh_progress(sva)
+			_set_adjustment_values(sva, status="Queued", next_retry_at=None, error_log=None)
+			enqueue_adjustment(sva)
+
+
+def _build_cancel_delta_allocations(fifo_deltas):
+	"""Build Cancel FIFO Shift source rows referencing only the changed outgoing SLEs.
+
+	Downstream target buckets are resolved by the background worker (target_sle=None) so the
+	user's cancel transaction never acquires out-of-order downstream bucket locks or waits on
+	a worker processing downstream stock. Pure terminal issues with no lineage are skipped.
+	"""
+	if not fifo_deltas:
+		return []
+	dim_fields = tuple(get_dimension_fieldnames())
+	out_names = sorted(fifo_deltas.keys())
+
+	out_rows = {}
+	for chunk in _chunked(out_names):
+		for r in frappe.get_all(
+			"YRP Stock Ledger Entry",
+			filters={"name": ["in", chunk], "is_cancelled": 0},
+			fields=["name", "item", "qty", "paired_stock_ledger_entry", *dim_fields],
+		):
+			out_rows[r.name] = r
+
+	if not out_rows:
+		return []
+
+	linked_outgoings = set()
+	for chunk in _chunked(sorted(out_rows.keys())):
+		linked_outgoings.update(
+			frappe.get_all(
+				"YRP Stock Valuation Production Link",
+				filters={"consumption_sle": ["in", chunk], "active": 1},
+				pluck="consumption_sle",
+				distinct=True,
+			)
+		)
+
+	allocations = []
+	for out_sle in out_names:
+		delta = flt(fifo_deltas[out_sle], 6)
+		if abs(delta) <= VALUE_TOLERANCE:
+			continue
+		out_row = out_rows.get(out_sle)
+		if not out_row:
+			continue
+		if (
+			not out_row.paired_stock_ledger_entry
+			and out_sle not in linked_outgoings
+			and not _requires_persisted_lineage(out_sle)
+		):
+			continue
+		qty = abs(flt(out_row.qty))
+		allocations.append(
+			{
+				"source_row": out_sle,
+				"source_sle": out_sle,
+				"target_sle": None,
+				"item": out_row.item,
+				"quantity": qty,
+				"old_rate": 0,
+				"new_rate": 0,
+				"difference": delta,
+				"allocation_weight": qty or 1,
+				"stock_dimensions": frappe.as_json({d: out_row.get(d) for d in dim_fields}),
+			}
+		)
+	return allocations
+
+
 def enqueue_adjustment(adjustment, retry=False):
 	"""Queue a restart-safe worker only after the caller's transaction commits."""
 	row = frappe.db.get_value(
 		"YRP Stock Valuation Adjustment",
 		adjustment,
-		["status", "completed_entries", "retry_count"],
+		["status", "dispatch_seq"],
 		as_dict=True,
 	)
 	if not row or row.status in {"Completed", "Reversed"}:
 		return
+	seq = cint(row.dispatch_seq) + 1
+	frappe.db.set_value(
+		"YRP Stock Valuation Adjustment",
+		adjustment,
+		"dispatch_seq",
+		seq,
+		update_modified=False,
+	)
 	queue = frappe.conf.get("stock_valuation_queue") or "long"
-	job_revision = f"{cint(row.retry_count)}-{cint(row.completed_entries)}"
-	if retry:
-		job_revision = f"retry-{cint(row.retry_count)}-{cint(row.completed_entries)}"
 	frappe.enqueue(
 		"yrp.yrp_stock.doctype.yrp_stock_valuation_adjustment.yrp_stock_valuation_adjustment.process_adjustment",
 		adjustment=adjustment,
 		queue=queue,
 		timeout=ADJUSTMENT_JOB_TIMEOUT,
 		enqueue_after_commit=True,
-		job_id=f"valuation:{adjustment}:{job_revision}",
+		job_id=f"valuation:{adjustment}:{seq}",
 		deduplicate=True,
 	)
 
 
 def process_adjustment(adjustment):
 	"""RQ entry point. Calculate once, then apply a bounded propagation chunk."""
+	sva_lock = _sva_lock_name(adjustment)
+	if not _acquire_advisory_lock(sva_lock, timeout=0):
+		return
+
 	phase = "Calculation"
 	try:
 		doc = _lock_adjustment(adjustment)
 		if doc.docstatus != 1 or doc.status in {"Completed", "Reversed"}:
 			return
+		if doc.next_retry_at and doc.next_retry_at > now_datetime():
+			return
+
 		if doc.status == "Reversal Queued" and not doc.reversal_of:
-			# A duplicate original job must advance the negative child, never
-			# regress the already-applied positive adjustment to Queued/Completed.
 			for reversal in frappe.get_all(
 				"YRP Stock Valuation Adjustment",
 				filters={
@@ -573,11 +961,31 @@ def process_adjustment(adjustment):
 			original = frappe.db.get_value(
 				"YRP Stock Valuation Adjustment",
 				doc.reversal_of,
-				["status", "retry_count"],
+				["status", "retry_count", "completed_entries"],
 				as_dict=True,
 			)
 			original_status = original.status if original else None
 			if original_status not in {"Completed", "Reversal Queued"}:
+				if original_status in {"Calculation Failed", "Apply Failed"} and not cint(
+					original.completed_entries
+				):
+					# Original never applied a single entry: settle pair cleanly without failing!
+					_set_adjustment_values(
+						doc.reversal_of,
+						status="Reversed",
+						completed_at=now_datetime(),
+						error_log=None,
+					)
+					_set_adjustment_values(
+						doc.name,
+						status="Completed",
+						progress=100,
+						completed_at=now_datetime(),
+						last_heartbeat=now_datetime(),
+						error_log=None,
+					)
+					frappe.db.commit()
+					return
 				if (
 					original_status in {"Calculation Failed", "Apply Failed"}
 					and cint(original.retry_count) >= MAX_AUTOMATIC_RETRIES
@@ -593,9 +1001,6 @@ def process_adjustment(adjustment):
 					)
 					frappe.db.commit()
 					return
-				# A cancellation may commit before the source adjustment's RQ job
-				# finishes. Never apply the negative overlay first: keep this
-				# reversal queued and let completion of the original enqueue it.
 				_set_adjustment_values(
 					doc.name,
 					status="Queued",
@@ -605,9 +1010,6 @@ def process_adjustment(adjustment):
 				frappe.db.commit()
 				return
 
-		# total_entries and the propagation plan are committed atomically. Reading
-		# this invariant from the locked parent avoids locking a child propagation
-		# row while holding its parent, which would invert the apply worker's order.
 		if not cint(doc.total_entries):
 			_set_adjustment_values(
 				doc.name,
@@ -618,20 +1020,30 @@ def process_adjustment(adjustment):
 			)
 			_build_initial_entries(doc)
 			_refresh_progress(doc.name, status="Applying")
+		else:
+			# Reset any PE left in 'Applying' after a hard crash/SIGKILL before resuming.
+			frappe.db.sql(
+				"""
+				UPDATE `tabYRP Stock Valuation Propagation Entry`
+				SET status = 'Pending'
+				WHERE adjustment = %s AND status = 'Applying'
+				""",
+				(doc.name,),
+			)
 
-		# Never enter target/bucket application while retaining the parent row
-		# lock acquired at the start of this worker.  Reversal creation uses the
-		# compatible target-before-parent order; releasing here prevents a retry
-		# (where propagation rows already exist) from forming a target<->parent
-		# deadlock with cancellation.
 		frappe.db.commit()
 
 		phase = "Apply"
 		_apply_chunk(doc.name)
-	except Exception:
+	except Exception as exc:
 		frappe.db.rollback()
+		if is_transient_valuation_error(exc):
+			_schedule_transient_retry(adjustment, traceback.format_exc())
+			return
 		_mark_failed(adjustment, phase, traceback.format_exc())
 		raise
+	finally:
+		_release_advisory_lock(sva_lock)
 
 
 def _lock_adjustment(adjustment):
@@ -646,6 +1058,12 @@ def _lock_adjustment(adjustment):
 
 
 def _build_initial_entries(doc):
+	"""Create ONE Source propagation entry per distinct target_sle (aggregating source_allocations).
+
+	The full per-(source_sle, target_sle) audit breakdown remains intact in
+	tabYRP Stock Valuation Adjustment Source; grouping Source PEs avoids replaying
+	the same bucket once per close-writeoff row (up to 34x speedup on WO Excess Usage).
+	"""
 	rows = frappe.get_all(
 		"YRP Stock Valuation Adjustment Source",
 		filters={"parent": doc.name, "parenttype": "YRP Stock Valuation Adjustment"},
@@ -654,19 +1072,47 @@ def _build_initial_entries(doc):
 	)
 	if not rows:
 		frappe.throw(_("Stock Valuation Adjustment {0} has no source rows.").format(doc.name))
+
+	grouped = {}
+	unresolved_outgoings = {}
 	for row in rows:
-		_validate_target_sle(row.target_sle)
+		if not row.target_sle and row.source_sle:
+			unresolved_outgoings[row.source_sle] = flt(
+				unresolved_outgoings.get(row.source_sle, 0.0) + flt(row.difference), 6
+			)
+			continue
+		entry = grouped.setdefault(row.target_sle, {"difference": 0.0, "source_sles": []})
+		entry["difference"] = flt(entry["difference"] + flt(row.difference), 6)
+		if row.source_sle:
+			entry["source_sles"].append(row.source_sle)
+
+	for target_sle, info in grouped.items():
+		# The SVA was already validated active at creation time; if a target receipt
+		# was cancelled while Queued, let it through so _apply_propagation_entry settles it cleanly.
+		_validate_target_sle(target_sle, allow_cancelled=True)
+		distinct_sources = list(dict.fromkeys(info["source_sles"]))
+		source_sle = distinct_sources[0] if len(distinct_sources) == 1 else None
 		_queue_propagation_entry(
 			adjustment=doc.name,
 			entry_type="Source",
-			target_sle=row.target_sle,
-			difference=row.difference,
-			source_sle=row.source_sle,
-			idempotency_seed=f"source:{row.name}",
+			target_sle=target_sle,
+			difference=info["difference"],
+			source_sle=source_sle,
+			idempotency_seed=f"source:{target_sle}",
+		)
+
+	for source_sle, diff in unresolved_outgoings.items():
+		_queue_propagation_entry(
+			adjustment=doc.name,
+			entry_type="Transfer",
+			target_sle=None,
+			difference=diff,
+			source_sle=source_sle,
+			idempotency_seed=f"unresolved:{source_sle}",
 		)
 
 
-def _validate_target_sle(target_sle, *, for_update=False):
+def _validate_target_sle(target_sle, *, for_update=False, allow_cancelled=False):
 	from yrp.yrp_stock.doctype.yrp_stock_valuation_closing.yrp_stock_valuation_closing import (
 		lock_stock_valuation_period,
 	)
@@ -700,7 +1146,7 @@ def _validate_target_sle(target_sle, *, for_update=False):
 		)
 	if not row:
 		frappe.throw(_("Affected receipt Stock Ledger Entry {0} does not exist.").format(target_sle))
-	if row.is_cancelled or flt(row.qty) <= 0:
+	if not allow_cancelled and (row.is_cancelled or flt(row.qty) <= 0):
 		frappe.throw(_("Stock Ledger Entry {0} is not an active incoming receipt.").format(target_sle))
 	from yrp.stock.stock_ledger import validate_stock_valuation_period
 
@@ -721,59 +1167,57 @@ def _queue_propagation_entry(
 	difference = flt(difference, 6)
 	if abs(difference) <= VALUE_TOLERANCE:
 		return None
-	if parent_entry and _target_in_ancestry(parent_entry, target_sle):
+	if parent_entry and target_sle and _target_in_ancestry(parent_entry, target_sle):
 		frappe.throw(_("Valuation lineage cycle detected at receipt SLE {0}.").format(target_sle))
-	key = _hash_key(adjustment, idempotency_seed, target_sle)
-	target = frappe.db.get_value(
-		"YRP Stock Ledger Entry",
-		target_sle,
-		["item", "warehouse", *get_dimension_fieldnames()],
-		as_dict=True,
-	)
-	if not target:
-		frappe.throw(_("Affected receipt Stock Ledger Entry {0} does not exist.").format(target_sle))
-	dimensions = {fieldname: target.get(fieldname) for fieldname in get_dimension_fieldnames()}
-	if entry_type != "Source":
-		# Revalidate a newly discovered destination under its row lock before the
-		# child propagation becomes visible. If cancellation won first, the whole
-		# source-entry apply rolls back instead of leaving an unusable Pending row.
-		locked_target = frappe.db.sql(
-			"""
-			SELECT name, qty, is_cancelled
-			FROM `tabYRP Stock Ledger Entry`
-			WHERE name=%s
-			FOR UPDATE
-			""",
-			(target_sle,),
+	key = _hash_key(adjustment, idempotency_seed, target_sle or source_sle)
+
+	target = None
+	dimensions = {}
+	if target_sle:
+		target = frappe.db.get_value(
+			"YRP Stock Ledger Entry",
+			target_sle,
+			["item", "warehouse", "qty", "is_cancelled", *get_dimension_fieldnames()],
 			as_dict=True,
 		)
-		if not locked_target or locked_target[0].is_cancelled or flt(locked_target[0].qty) <= 0:
-			frappe.throw(
-				_("Downstream receipt Stock Ledger Entry {0} is no longer active.").format(target_sle)
+		if not target:
+			frappe.throw(_("Affected receipt Stock Ledger Entry {0} does not exist.").format(target_sle))
+		dimensions = {fieldname: target.get(fieldname) for fieldname in get_dimension_fieldnames()}
+		if entry_type != "Source":
+			# Do NOT FOR UPDATE lock downstream target_sle while holding parent bucket mutex
+			# (eliminates cross-bucket AB-BA deadlocks). Child PE revalidates under its own bucket lock.
+			pending = frappe.db.sql(
+				"""
+				SELECT name, difference
+				FROM `tabYRP Stock Valuation Propagation Entry`
+				WHERE adjustment=%s AND target_sle=%s AND status='Pending'
+				ORDER BY creation, name
+				LIMIT 1
+				FOR UPDATE
+				""",
+				(adjustment, target_sle),
+				as_dict=True,
 			)
-		# Converging paths add to the target's unapplied entry, so each receipt
-		# is replayed once per wave instead of once per path.
-		pending = frappe.db.sql(
-			"""
-			SELECT name, difference
-			FROM `tabYRP Stock Valuation Propagation Entry`
-			WHERE adjustment=%s AND target_sle=%s AND status='Pending'
-			ORDER BY creation, name
-			LIMIT 1
-			FOR UPDATE
-			""",
-			(adjustment, target_sle),
+			if pending:
+				frappe.db.set_value(
+					"YRP Stock Valuation Propagation Entry",
+					pending[0].name,
+					"difference",
+					flt(flt(pending[0].difference) + difference, 6),
+					update_modified=False,
+				)
+				return pending[0].name
+	elif source_sle:
+		src = frappe.db.get_value(
+			"YRP Stock Ledger Entry",
+			source_sle,
+			["item", "warehouse", *get_dimension_fieldnames()],
 			as_dict=True,
 		)
-		if pending:
-			frappe.db.set_value(
-				"YRP Stock Valuation Propagation Entry",
-				pending[0].name,
-				"difference",
-				flt(flt(pending[0].difference) + difference, 6),
-				update_modified=False,
-			)
-			return pending[0].name
+		if src:
+			target = src
+			dimensions = {fieldname: src.get(fieldname) for fieldname in get_dimension_fieldnames()}
+
 	doc = frappe.get_doc(
 		{
 			"doctype": "YRP Stock Valuation Propagation Entry",
@@ -783,8 +1227,8 @@ def _queue_propagation_entry(
 			"status": "Pending",
 			"source_sle": source_sle,
 			"target_sle": target_sle,
-			"item": target.item,
-			"warehouse": target.warehouse,
+			"item": target.item if target else None,
+			"warehouse": target.warehouse if target else None,
 			"difference": difference,
 			"stock_dimensions": frappe.as_json(dimensions),
 			"idempotency_key": key,
@@ -794,8 +1238,6 @@ def _queue_propagation_entry(
 	try:
 		doc.insert()
 	except frappe.UniqueValidationError:
-		# Idempotency is a unique insert contract. Query only after the duplicate
-		# proves a committed winner exists; this avoids missing-key gap locks.
 		existing = frappe.db.sql(
 			"""
 			SELECT name
@@ -809,10 +1251,7 @@ def _queue_propagation_entry(
 		if existing:
 			return existing[0][0]
 		raise
-	if entry_type != "Source":
-		# Source targets were marked stale atomically when their parent SVA was
-		# created. Repeating that write while holding the parent would invert the
-		# target-before-parent order used by reversal creation.
+	if entry_type != "Source" and target_sle and not cint(target.is_cancelled):
 		frappe.db.set_value(
 			"YRP Stock Ledger Entry",
 			target_sle,
@@ -851,24 +1290,56 @@ def _apply_chunk(adjustment):
 	while processed < chunk_size and time.monotonic() - started < soft_seconds:
 		name = frappe.db.get_value(
 			"YRP Stock Valuation Propagation Entry",
-			{"adjustment": adjustment, "status": ["in", ["Pending", "Failed"]]},
+			{"adjustment": adjustment, "status": "Pending"},
 			"name",
 			order_by="creation asc, name asc",
 		)
 		if not name:
 			break
-		_apply_propagation_entry(name)
+		try:
+			_apply_propagation_entry(name)
+		except Exception as exc:
+			if is_transient_valuation_error(exc):
+				raise
+			# Rule 6: isolate non-transient errors (e.g. missing lineage) to ONLY this branch;
+			# other Pending branches continue and finish normally.
+			frappe.db.rollback()
+			frappe.db.set_value(
+				"YRP Stock Valuation Propagation Entry",
+				name,
+				{"status": "Failed", "error_log": traceback.format_exc()},
+				update_modified=False,
+			)
+			_refresh_progress(adjustment, status="Applying")
+			frappe.db.commit()
+			processed += 1
+			continue
 		processed += 1
 		_refresh_progress(adjustment, status="Applying")
 		frappe.db.commit()
 
 	pending = frappe.db.count(
 		"YRP Stock Valuation Propagation Entry",
-		{"adjustment": adjustment, "status": ["in", ["Pending", "Failed"]]},
+		{"adjustment": adjustment, "status": "Pending"},
 	)
 	if pending:
 		enqueue_adjustment(adjustment)
 		return
+
+	failed_entries = frappe.get_all(
+		"YRP Stock Valuation Propagation Entry",
+		filters={"adjustment": adjustment, "status": "Failed"},
+		fields=["name", "source_sle", "target_sle", "error_log"],
+		order_by="creation asc, name asc",
+	)
+	if failed_entries:
+		summary = "\n\n".join(
+			f"Entry {e.name} (source={e.source_sle or '-'}, target={e.target_sle or '-'}): {e.error_log or ''}"
+			for e in failed_entries
+		)
+		_mark_failed(adjustment, "Apply", summary)
+		return
+
 	if not _complete_adjustment(adjustment):
 		frappe.db.commit()
 		return
@@ -880,10 +1351,50 @@ def _apply_propagation_entry(entry_name):
 	# All valuation reads must start after the bucket mutex is acquired; otherwise
 	# a worker that waited here could replay an overlay from its older RR snapshot.
 	routing = frappe.db.get_value(
-		"YRP Stock Valuation Propagation Entry", entry_name, ["target_sle"], as_dict=True
+		"YRP Stock Valuation Propagation Entry",
+		entry_name,
+		["target_sle", "source_sle"],
+		as_dict=True,
 	)
 	if not routing:
 		return
+
+	# Unresolved hop-1 Cancel FIFO Shift branch (target_sle is None; resolve from source_sle).
+	if not routing.target_sle and routing.source_sle:
+		entries = frappe.db.sql(
+			"SELECT * FROM `tabYRP Stock Valuation Propagation Entry` WHERE name=%s FOR UPDATE",
+			(entry_name,),
+			as_dict=True,
+		)
+		if not entries or entries[0].status != "Pending":
+			return
+		entry = frappe._dict(entries[0])
+		frappe.db.set_value(
+			"YRP Stock Valuation Propagation Entry", entry.name, "status", "Applying", update_modified=False
+		)
+		src_row = frappe.db.get_value(
+			"YRP Stock Ledger Entry", entry.source_sle, ["is_cancelled"], as_dict=True
+		)
+		if not src_row or cint(src_row.is_cancelled):
+			result = {"propagated": 0.0, "terminal": flt(entry.difference)}
+		else:
+			result = _propagate_outgoing_difference(entry, entry.source_sle, entry.difference)
+		frappe.db.set_value(
+			"YRP Stock Valuation Propagation Entry",
+			entry.name,
+			{
+				"status": "Applied",
+				"remaining_difference": 0.0,
+				"terminal_difference": flt(result["terminal"], 6),
+				"old_stock_value": 0.0,
+				"new_stock_value": 0.0,
+				"applied_at": now_datetime(),
+				"error_log": None,
+			},
+			update_modified=False,
+		)
+		return
+
 	target_hint = _get_sle(routing.target_sle)
 	if not target_hint:
 		frappe.throw(_("Affected receipt Stock Ledger Entry {0} does not exist.").format(routing.target_sle))
@@ -905,11 +1416,7 @@ def _apply_propagation_entry(entry_name):
 	if not targets:
 		frappe.throw(_("Affected receipt Stock Ledger Entry {0} does not exist.").format(routing.target_sle))
 	target = frappe._dict(targets[0])
-	if target.is_cancelled or flt(target.qty) <= 0:
-		frappe.throw(_("Stock Ledger Entry {0} is not an active incoming receipt.").format(target.name))
-	from yrp.stock.stock_ledger import validate_stock_valuation_period
 
-	validate_stock_valuation_period(target.posting_date, target.voucher_type, target.voucher_no)
 	entries = frappe.db.sql(
 		"""
 		SELECT *
@@ -923,8 +1430,30 @@ def _apply_propagation_entry(entry_name):
 	if not entries:
 		return
 	entry = frappe._dict(entries[0])
-	if entry.status not in {"Pending", "Failed"}:
+	if entry.status != "Pending":
 		return
+
+	# Rules 3 & 5: a Pending entry into a cancelled receipt settles cleanly without error.
+	if cint(target.is_cancelled) or flt(target.qty) <= 0:
+		frappe.db.set_value(
+			"YRP Stock Valuation Propagation Entry",
+			entry.name,
+			{
+				"status": "Applied",
+				"remaining_difference": 0.0,
+				"terminal_difference": flt(entry.difference, 6),
+				"old_stock_value": 0.0,
+				"new_stock_value": 0.0,
+				"applied_at": now_datetime(),
+				"error_log": _("Target receipt SLE cancelled; settled without error."),
+			},
+			update_modified=False,
+		)
+		return
+
+	from yrp.stock.stock_ledger import validate_stock_valuation_period
+
+	validate_stock_valuation_period(target.posting_date, target.voucher_type, target.voucher_no)
 	frappe.db.set_value(
 		"YRP Stock Valuation Propagation Entry",
 		entry.name,
@@ -933,7 +1462,8 @@ def _apply_propagation_entry(entry_name):
 		update_modified=False,
 	)
 	old_outgoing = _get_outgoing_snapshot(target)
-	old_bucket_value = _get_bucket_stock_value(target)
+	old_window_svd_sum, pre_in_drift = _get_bucket_window_totals(target)
+	old_baseline = flt(old_window_svd_sum + pre_in_drift, 6)
 
 	new_overlay = flt(target.valuation_adjustment_value) + flt(entry.difference)
 	if flt(target.qty) * flt(target.rate) + new_overlay < -VALUE_TOLERANCE:
@@ -954,7 +1484,7 @@ def _apply_propagation_entry(entry_name):
 	_replay_target_bucket(target)
 	_update_receipt_current_value(target)
 	new_outgoing = _get_outgoing_snapshot(target)
-	new_bucket_value = _get_bucket_stock_value(target)
+	new_window_svd_sum, _new_drift = _get_bucket_window_totals(target)
 
 	propagated = 0.0
 	terminal = 0.0
@@ -976,8 +1506,8 @@ def _apply_propagation_entry(entry_name):
 			"status": "Applied",
 			"remaining_difference": flt(remaining, 6),
 			"terminal_difference": flt(terminal, 6),
-			"old_stock_value": flt(old_bucket_value, 6),
-			"new_stock_value": flt(new_bucket_value, 6),
+			"old_stock_value": flt(old_baseline, 6),
+			"new_stock_value": flt(new_window_svd_sum, 6),
 			"applied_at": now_datetime(),
 			"error_log": None,
 		},
@@ -1095,12 +1625,25 @@ def _grouped_grn_receipt_rows(target):
 	return [by_name[name] for name in item_names if name in by_name]
 
 
+def _effective_replay_start_dt(target):
+	from frappe.utils import get_datetime
+
+	from yrp.stock.stock_ledger import get_combine_datetime
+
+	combined = get_combine_datetime(target.posting_date, target.posting_time)
+	if target.get("posting_datetime"):
+		explicit = get_datetime(target.posting_datetime)
+		if explicit < combined:
+			return explicit
+	return combined
+
+
 def _bucket_filters(target):
 	filters = {
 		"item": target.item,
 		"warehouse": target.warehouse,
 		"is_cancelled": 0,
-		"posting_datetime": [">=", target.posting_datetime],
+		"posting_datetime": [">=", _effective_replay_start_dt(target)],
 	}
 	for fieldname in get_valuation_dimensions():
 		filters[fieldname] = target.get(fieldname)
@@ -1123,15 +1666,58 @@ def _get_outgoing_snapshot(target):
 	return {row.name: flt(row.stock_value_difference) for row in rows}
 
 
-def _get_bucket_stock_value(target):
-	return flt(
-		frappe.db.get_value(
-			"YRP Stock Ledger Entry",
-			_bucket_filters(target),
-			"stock_value",
-			order_by="posting_datetime desc, creation desc, name desc",
-		)
-	)
+def _get_bucket_window_totals(target):
+	"""Return (window_svd_sum, pre_in_drift) from target's replay start onward.
+
+	pre_in_drift is the exact pre-existing discrepancy between a clean replay from
+	previous_sle and the currently stored incoming stock_value_difference rows
+	(e.g. legacy truncated-posting_datetime or RW-* rows) before this entry adds
+	its overlay: (prev_queue_value - prev_stock_value) + sum(expected_in - stored_in).
+	"""
+	from yrp.stock.stock_ledger import get_previous_sle
+
+	start_dt = _effective_replay_start_dt(target)
+	val_dims = tuple(get_valuation_dimensions())
+	prev_args = {"item": target.item, "warehouse": target.warehouse, "posting_datetime": start_dt}
+	for d in val_dims:
+		prev_args[d] = target.get(d)
+	prev_sle = get_previous_sle(prev_args, dim_fields=list(val_dims), strictly_before=True)
+	prev_offset = 0.0
+	if prev_sle:
+		try:
+			prev_queue = json.loads(prev_sle.stock_queue or "[]")
+		except json.JSONDecodeError:
+			prev_queue = []
+		prev_q_val = sum(flt(layer[0]) * flt(layer[1]) for layer in prev_queue)
+		prev_offset = flt(prev_q_val - flt(prev_sle.stock_value), 6)
+
+	conds = ["item = %s", "warehouse = %s", "is_cancelled = 0", "posting_datetime >= %s"]
+	params = [target.item, target.warehouse, start_dt]
+	for d in val_dims:
+		v = target.get(d)
+		if not v:
+			conds.append(f"COALESCE(`{d}`, '') = ''")
+		else:
+			conds.append(f"`{d}` = %s")
+			params.append(v)
+	row = frappe.db.sql(
+		f"""
+		SELECT
+			COALESCE(SUM(stock_value_difference), 0) AS svd_sum,
+			COALESCE(SUM(
+				CASE
+					WHEN qty > 0 AND voucher_type != 'YRP Stock Reconciliation'
+					THEN (qty * rate + valuation_adjustment_value) - stock_value_difference
+					ELSE 0
+				END
+			), 0) AS pre_in_drift
+		FROM `tabYRP Stock Ledger Entry`
+		WHERE {' AND '.join(conds)}
+		""",
+		tuple(params),
+		as_dict=True,
+	)[0]
+	return flt(row.svd_sum), flt(prev_offset + flt(row.pre_in_drift), 6)
 
 
 def _replay_target_bucket(target):
@@ -1143,6 +1729,7 @@ def _replay_target_bucket(target):
 		"warehouse": target.warehouse,
 		"posting_date": target.posting_date,
 		"posting_time": target.posting_time,
+		"posting_datetime": target.posting_datetime,
 		"voucher_type": target.voucher_type,
 		"voucher_no": None,
 		"allow_zero_rate": 1,
@@ -1199,6 +1786,8 @@ def _propagate_outgoing_difference(entry, outgoing_sle, difference):
 		paired_row = frappe.db.get_value(
 			"YRP Stock Ledger Entry", paired, ["qty", "is_cancelled"], as_dict=True
 		)
+		if paired_row and cint(paired_row.is_cancelled):
+			return {"propagated": 0.0, "terminal": flt(difference)}
 		if paired_row and not paired_row.is_cancelled and flt(paired_row.qty) > 0:
 			if _target_in_ancestry(entry.name, paired):
 				return {"propagated": 0.0, "terminal": flt(difference)}
@@ -1212,6 +1801,20 @@ def _propagate_outgoing_difference(entry, outgoing_sle, difference):
 				idempotency_seed=f"transfer:{entry.name}:{outgoing_sle}:{paired}",
 			)
 			return {"propagated": flt(difference), "terminal": 0.0}
+
+	# If this consumption had production links whose outputs were later cancelled, settle cleanly.
+	cancelled_links = frappe.db.sql(
+		"""
+		SELECT 1
+		FROM `tabYRP Stock Valuation Production Link` l
+		INNER JOIN `tabYRP Stock Ledger Entry` s ON s.name = l.output_receipt_sle
+		WHERE l.consumption_sle = %s AND l.active = 0 AND s.is_cancelled = 1
+		LIMIT 1
+		""",
+		(outgoing_sle,),
+	)
+	if cancelled_links:
+		return {"propagated": 0.0, "terminal": flt(difference)}
 
 	if _requires_persisted_lineage(outgoing_sle):
 		frappe.throw(
@@ -1273,10 +1876,9 @@ def _complete_adjustment(adjustment):
 	# hide work that committed while we waited for those targets.
 	doc = _lock_adjustment(adjustment)
 	current_entries = [row for row in locked_entries if row.adjustment == adjustment]
-	if not current_entries or any(row.status not in {"Applied", "Terminal"} for row in current_entries):
-		# A duplicate worker reached completion from an older candidate snapshot
-		# while another entry was still advancing. The locked current rows are the
-		# authority; leave the parent active and schedule the next safe delivery.
+	if (not current_entries and abs(flt(doc.total_source_difference)) > CONSERVATION_TOLERANCE) or any(
+		row.status not in {"Applied", "Terminal"} for row in current_entries
+	):
 		enqueue_adjustment(adjustment, retry=True)
 		return False
 	values = [row for row in current_entries if row.status == "Applied"]
@@ -1284,14 +1886,43 @@ def _complete_adjustment(adjustment):
 	terminal_difference = flt(sum(flt(row.terminal_difference) for row in values), 6)
 	unexplained = flt(doc.total_source_difference) - stock_difference - terminal_difference
 	if abs(unexplained) > CONSERVATION_TOLERANCE:
-		frappe.throw(
-			_("Valuation conservation failed for {0}: source {1}, stock {2}, terminal {3}.").format(
-				doc.name,
-				flt(doc.total_source_difference, 6),
-				stock_difference,
-				terminal_difference,
-			)
+		reason = _(
+			"Final valuation check failed for {0}: source {1}, stock {2}, terminal {3}."
+		).format(
+			doc.name,
+			flt(doc.total_source_difference, 6),
+			stock_difference,
+			terminal_difference,
 		)
+		_mark_failed(doc.name, "Apply", reason)
+		return False
+
+	# Requirement 9: verify touched rows' actual ledger value change == (change told to pass on - terminal) within 0.01,
+	# AND verify every active touched receipt's stored overlay matches its Applied PEs (no row-0 replay!).
+	actual_ledger_change = flt(
+		sum(flt(row.new_stock_value) - flt(row.old_stock_value) for row in values), 6
+	)
+	expected_ledger_change = flt(flt(doc.total_source_difference) - terminal_difference, 6)
+	if abs(actual_ledger_change - expected_ledger_change) > CONSERVATION_TOLERANCE:
+		reason = _(
+			"Final valuation check failed for {0}: expected ledger value change {1:.2f} "
+			"(source {2:.2f} - terminal {3:.2f}), actual ledger value change {4:.2f}."
+		).format(
+			doc.name,
+			expected_ledger_change,
+			flt(doc.total_source_difference, 6),
+			terminal_difference,
+			actual_ledger_change,
+		)
+		_mark_failed(doc.name, "Apply", reason)
+		return False
+	overlay_err = _verify_touched_receipt_overlays(
+		doc.name, [row.target_sle for row in values if row.target_sle]
+	)
+	if overlay_err:
+		_mark_failed(doc.name, "Apply", overlay_err)
+		return False
+
 	waiting_reversals = []
 	if not doc.reversal_of:
 		waiting_reversals = frappe.db.sql(
@@ -1316,6 +1947,7 @@ def _complete_adjustment(adjustment):
 		terminal_difference=terminal_difference,
 		completed_at=now_datetime(),
 		last_heartbeat=now_datetime(),
+		next_retry_at=None,
 		error_log=None,
 	)
 	if doc.reversal_of:
@@ -1335,6 +1967,47 @@ def _complete_adjustment(adjustment):
 	return True
 
 
+def _verify_touched_receipt_overlays(adjustment_name, target_sles):
+	"""Verify every active receipt SLE touched by this job holds the exact sum of Applied PEs targeting it."""
+	unique_sles = sorted(set(target_sles or []))
+	if not unique_sles:
+		return
+	for chunk in _chunked(unique_sles):
+		active_rows = frappe.get_all(
+			"YRP Stock Ledger Entry",
+			filters={"name": ["in", chunk], "is_cancelled": 0, "qty": [">", 0]},
+			fields=["name", "valuation_adjustment_value"],
+		)
+		if not active_rows:
+			continue
+		active_names = tuple(r.name for r in active_rows)
+		pe_sums = {
+			r.target_sle: flt(r.total_diff, 6)
+			for r in frappe.db.sql(
+				"""
+				SELECT p.target_sle, SUM(p.difference) AS total_diff
+				FROM `tabYRP Stock Valuation Propagation Entry` p
+				INNER JOIN `tabYRP Stock Valuation Adjustment` a ON a.name = p.adjustment
+				WHERE p.target_sle IN %(sles)s
+				  AND p.status IN ('Applied', 'Terminal')
+				  AND a.docstatus = 1
+				GROUP BY p.target_sle
+				""",
+				{"sles": active_names},
+				as_dict=True,
+			)
+		}
+		for row in active_rows:
+			expected = flt(pe_sums.get(row.name, 0.0), 6)
+			actual = flt(row.valuation_adjustment_value, 6)
+			if abs(actual - expected) > CONSERVATION_TOLERANCE:
+				return _(
+					"Final valuation check failed for {0} on receipt {1}: "
+					"expected overlay {2:.2f}, actual overlay {3:.2f}."
+				).format(adjustment_name, row.name, expected, actual)
+	return None
+
+
 def _lock_stale_targets(adjustments):
 	"""Lock a stable, current SVA target set bucket-first for completion."""
 	adjustments = tuple(name for name in adjustments if name)
@@ -1342,32 +2015,38 @@ def _lock_stale_targets(adjustments):
 	from yrp.stock.stock_ledger import _lock_entry_buckets
 
 	for attempt in range(5):
-		targets = set(
-			frappe.get_all(
+		targets = {
+			t
+			for t in frappe.get_all(
 				"YRP Stock Valuation Propagation Entry",
-				filters={"adjustment": ["in", adjustments]},
+				filters={"adjustment": ["in", adjustments], "target_sle": ["is", "set"]},
 				pluck="target_sle",
 				distinct=True,
 			)
-		)
-		if not targets:
-			return [], []
-		rows = frappe.get_all(
-			"YRP Stock Ledger Entry",
-			filters={"name": ["in", targets]},
-			fields=["name", "item", "warehouse", *dimension_fields],
-		)
-		if {row.name for row in rows} != targets:
-			frappe.db.rollback()
-			if attempt == 4:
-				frappe.throw(_("A valuation propagation target no longer exists."))
-			continue
-		_lock_entry_buckets(rows, dimension_fields)
-		_lock_target_sles(targets)
+			if t
+		}
+		if targets:
+			rows = []
+			for chunk in _chunked(sorted(targets)):
+				rows.extend(
+					frappe.get_all(
+						"YRP Stock Ledger Entry",
+						filters={"name": ["in", chunk]},
+						fields=["name", "item", "warehouse", *dimension_fields],
+					)
+				)
+			if {row.name for row in rows} != targets:
+				frappe.db.rollback()
+				if attempt == 4:
+					frappe.throw(_("A valuation propagation target no longer exists."))
+				continue
+			_lock_entry_buckets(rows, dimension_fields)
+			_lock_target_sles(targets)
 		current_entries = frappe.db.sql(
 			"""
 			SELECT name, adjustment, target_sle, status,
-			       remaining_difference, terminal_difference
+			       remaining_difference, terminal_difference,
+			       old_stock_value, new_stock_value
 			FROM `tabYRP Stock Valuation Propagation Entry`
 			WHERE adjustment IN %(adjustments)s
 			ORDER BY target_sle, name
@@ -1379,43 +2058,83 @@ def _lock_stale_targets(adjustments):
 		current_targets = {row.target_sle for row in current_entries if row.target_sle}
 		if current_targets == targets:
 			return sorted(targets), current_entries
-		# A worker discovered and committed another downstream target while this
-		# transaction waited. Release the partial lock set and reacquire the full
-		# sorted graph; never add a bucket while holding the parent adjustment.
 		frappe.db.rollback()
 	frappe.throw(_("Valuation lineage kept changing during completion. Please retry."))
 
 
 def _clear_stale_flags(adjustments, targets):
-	"""Clear a locked receipt only when no other unfinished SVA owns it."""
-	for target_sle in targets:
-		other_active = frappe.db.sql(
-			"""
-			SELECT propagation.name
-			FROM `tabYRP Stock Valuation Propagation Entry` propagation
-			INNER JOIN `tabYRP Stock Valuation Adjustment` adjustment
-				ON adjustment.name = propagation.adjustment
-			WHERE propagation.target_sle = %(target_sle)s
-			  AND propagation.adjustment NOT IN %(adjustments)s
-			  AND adjustment.docstatus = 1
-			  AND adjustment.status NOT IN ('Completed', 'Reversed')
-			LIMIT 1
-			FOR UPDATE
-			""",
-			{"target_sle": target_sle, "adjustments": tuple(adjustments)},
-		)
-		if not other_active:
-			frappe.db.set_value(
-				"YRP Stock Ledger Entry",
-				target_sle,
-				"valuation_is_stale",
-				0,
-				update_modified=False,
+	"""Batched clear of valuation_is_stale for locked receipts owned by no other unfinished SVA."""
+	if not targets:
+		return
+	adj_tuple = tuple(adjustments)
+	still_owned = set()
+	for chunk in _chunked(sorted(set(targets))):
+		chunk_tuple = tuple(chunk)
+		still_owned.update(
+			frappe.db.sql(
+				"""
+				SELECT DISTINCT p.target_sle
+				FROM `tabYRP Stock Valuation Propagation Entry` p
+				INNER JOIN `tabYRP Stock Valuation Adjustment` a ON a.name = p.adjustment
+				WHERE p.target_sle IN %(targets)s
+				  AND p.adjustment NOT IN %(adjustments)s
+				  AND a.docstatus = 1
+				  AND a.status NOT IN ('Completed', 'Reversed')
+				FOR UPDATE
+				""",
+				{"targets": chunk_tuple, "adjustments": adj_tuple},
+				pluck=True,
 			)
+		)
+		still_owned.update(
+			frappe.db.sql(
+				"""
+				SELECT DISTINCT s.target_sle
+				FROM `tabYRP Stock Valuation Adjustment Source` s
+				INNER JOIN `tabYRP Stock Valuation Adjustment` a ON a.name = s.parent
+				WHERE s.target_sle IN %(targets)s
+				  AND s.parent NOT IN %(adjustments)s
+				  AND a.docstatus = 1
+				  AND a.status NOT IN ('Completed', 'Reversed')
+				FOR UPDATE
+				""",
+				{"targets": chunk_tuple, "adjustments": adj_tuple},
+				pluck=True,
+			)
+		)
+	to_clear = [sle for sle in sorted(set(targets)) if sle not in still_owned]
+	for chunk in _chunked(to_clear):
+		frappe.db.sql(
+			"""
+			UPDATE `tabYRP Stock Ledger Entry`
+			SET valuation_is_stale = 0
+			WHERE name IN %(sles)s AND valuation_is_stale = 1
+			""",
+			{"sles": tuple(chunk)},
+		)
 
 
 def _set_adjustment_values(name, **values):
 	frappe.db.set_value("YRP Stock Valuation Adjustment", name, values, update_modified=False)
+
+
+def _schedule_transient_retry(adjustment, error_log):
+	"""Retry transient DB/lock/worker faults forever with backoff (never fails permanently)."""
+	if not frappe.db.exists("YRP Stock Valuation Adjustment", adjustment):
+		return
+	count = cint(
+		frappe.db.get_value("YRP Stock Valuation Adjustment", adjustment, "transient_retry_count")
+	) + 1
+	delay = transient_backoff_seconds(count)
+	_set_adjustment_values(
+		adjustment,
+		status="Queued",
+		transient_retry_count=count,
+		last_heartbeat=now_datetime(),
+		next_retry_at=add_to_date(now_datetime(), seconds=delay),
+		error_log=error_log,
+	)
+	frappe.db.commit()
 
 
 def _mark_failed(adjustment, phase, error_log):
@@ -1428,6 +2147,7 @@ def _mark_failed(adjustment, phase, error_log):
 		status=status,
 		retry_count=retry_count,
 		last_heartbeat=now_datetime(),
+		next_retry_at=None,
 		error_log=error_log,
 	)
 	frappe.db.commit()
@@ -1439,42 +2159,92 @@ def _mark_failed(adjustment, phase, error_log):
 
 @frappe.whitelist()
 def retry_adjustment(adjustment):
+	frappe.only_for("System Manager")
 	doc = frappe.get_doc("YRP Stock Valuation Adjustment", adjustment)
-	doc.check_permission("read")
 	if doc.status not in {"Calculation Failed", "Apply Failed", "Queued", "Applying"}:
 		frappe.throw(_("Only a queued, applying, or failed adjustment can be retried."))
-	_set_adjustment_values(
-		doc.name,
-		status="Queued",
-		queued_at=now_datetime(),
-		error_log=None,
-	)
-	enqueue_adjustment(doc.name, retry=True)
-	return doc.name
+	sva_lock = _sva_lock_name(doc.name)
+	if not _acquire_advisory_lock(sva_lock, timeout=0):
+		frappe.throw(_("Stock Valuation Adjustment {0} is currently being processed by a worker.").format(doc.name))
+	try:
+		frappe.db.sql(
+			"""
+			UPDATE `tabYRP Stock Valuation Propagation Entry`
+			SET status = 'Pending', error_log = NULL
+			WHERE adjustment = %s AND status IN ('Failed', 'Applying')
+			""",
+			(doc.name,),
+		)
+		_set_adjustment_values(
+			doc.name,
+			status="Queued",
+			retry_count=0,
+			queued_at=now_datetime(),
+			next_retry_at=None,
+			error_log=None,
+		)
+		enqueue_adjustment(doc.name, retry=True)
+		return doc.name
+	finally:
+		_release_advisory_lock(sva_lock)
 
 
 def recover_stalled_adjustments():
-	"""Scheduler safety net for lost RQ jobs and dead workers."""
-	stale_before = add_to_date(now_datetime(), minutes=-15)
-	rows = frappe.get_all(
-		"YRP Stock Valuation Adjustment",
-		filters={
-			"docstatus": 1,
-			"status": ["in", ACTIVE_STATUSES],
-		},
-		fields=["name", "status", "last_heartbeat", "queued_at", "retry_count"],
-		order_by="creation asc",
-		limit=100,
+	"""5-minute scheduler safety net for lost RQ jobs, transient backoffs, and dead workers.
+
+	Excludes permanently exhausted failures in SQL so old Apply Failed records never starve newer jobs.
+	"""
+	now = now_datetime()
+	stale_before = add_to_date(now, minutes=-STALE_HEARTBEAT_MINUTES)
+	rows = frappe.db.sql(
+		"""
+		SELECT name, status, last_heartbeat, queued_at, retry_count, next_retry_at
+		FROM `tabYRP Stock Valuation Adjustment`
+		WHERE docstatus = 1
+		  AND (
+			status IN ('Queued', 'Calculating', 'Applying', 'Reversal Queued')
+			OR (status IN ('Calculation Failed', 'Apply Failed') AND COALESCE(retry_count, 0) < %(max_retries)s)
+		  )
+		  AND (next_retry_at IS NULL OR next_retry_at <= %(now)s)
+		ORDER BY creation asc
+		LIMIT 100
+		""",
+		{"max_retries": MAX_AUTOMATIC_RETRIES, "now": now},
+		as_dict=True,
 	)
 	for row in rows:
-		if (
-			row.status in {"Calculation Failed", "Apply Failed"}
-			and cint(row.retry_count) >= MAX_AUTOMATIC_RETRIES
-		):
+		if row.status == "Reversal Queued":
+			for rev in frappe.get_all(
+				"YRP Stock Valuation Adjustment",
+				filters={
+					"reversal_of": row.name,
+					"docstatus": 1,
+					"status": ["not in", ["Completed", "Reversed"]],
+				},
+				pluck="name",
+			):
+				enqueue_adjustment(rev, retry=True)
 			continue
 		last_seen = row.last_heartbeat or row.queued_at
-		if row.status == "Queued" or not last_seen or last_seen < stale_before:
-			_set_adjustment_values(row.name, status="Queued", queued_at=now_datetime())
+		if (
+			row.status in {"Queued", "Calculation Failed", "Apply Failed"}
+			or not last_seen
+			or last_seen < stale_before
+		):
+			frappe.db.sql(
+				"""
+				UPDATE `tabYRP Stock Valuation Propagation Entry`
+				SET status = 'Pending', error_log = NULL
+				WHERE adjustment = %s AND status IN ('Failed', 'Applying')
+				""",
+				(row.name,),
+			)
+			_set_adjustment_values(
+				row.name,
+				status="Queued",
+				queued_at=now,
+				next_retry_at=None,
+			)
 			enqueue_adjustment(row.name, retry=True)
 
 

@@ -465,22 +465,16 @@ class TestPurchaseInvoice(FrappeTestCase):
 		)
 		self.assertTrue(reversal)
 
-		# A corrected bill cannot race ahead of the old bill's signed reversal.
-		# It may be prepared as a draft, but its submission must wait until the
-		# previous valuation revision has reached its terminal Reversed state.
+		# A corrected bill is NOT blocked by the pending signed reversal; it
+		# submits cleanly and queues behind the reversal in chronological order.
 		pending_replacement = _purchase_invoice("Purchase Order", po.supplier, grn)
 		pending_replacement.allow_to_change_rate = 1
-		# Zero delta is intentional: it must still obey revision ordering even
-		# though it will not create a new adjustment after the reversal finishes.
 		pending_rate_row = _editable_rate_row(pending_replacement)
 		pending_rate_row.rate = flt(pending_rate_row.source_rate)
 		pending_replacement.save(ignore_permissions=True)
-		frappe.db.savepoint("before_pending_replacement_submit")
-		with self.assertRaisesRegex(frappe.ValidationError, "still Reversal Queued"):
-			pending_replacement.submit()
-		frappe.db.rollback(save_point="before_pending_replacement_submit")
-		pending_replacement.reload()
-		pending_replacement.delete(ignore_permissions=True)
+		pending_replacement.submit()
+		self.assertEqual(pending_replacement.docstatus, 1)
+		pending_replacement.cancel()
 
 		process_adjustment(reversal)
 		self.assertAlmostEqual(
