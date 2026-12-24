@@ -250,9 +250,11 @@ scheduler_events = {
 	],
 	"hourly": [
 		"yrp.yrp_stock.doctype.yrp_repost_item_valuation.yrp_repost_item_valuation.repost_entries",
-		"yrp.yrp_stock.doctype.yrp_stock_valuation_adjustment.yrp_stock_valuation_adjustment.recover_stalled_adjustments",
 	],
 	"cron": {
+		"*/5 * * * *": [
+			"yrp.yrp_stock.doctype.yrp_stock_valuation_adjustment.yrp_stock_valuation_adjustment.recover_stalled_adjustments",
+		],
 		"0 1 * * *": [
 			"yrp.tasks.daily",
 		],

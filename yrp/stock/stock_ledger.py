@@ -120,110 +120,109 @@ def _validate_sl_entries_period(sl_entries):
 		validate_stock_valuation_period(*key)
 
 
-def _validate_no_active_valuation_for_cancel(sl_entries):
-	"""Do not remove ledger nodes owned by unfinished or unreversed valuation."""
-	if not sl_entries or not frappe.db.exists("DocType", "YRP Stock Valuation Adjustment"):
-		return
-	voucher_type = sl_entries[0].get("voucher_type")
-	voucher_no = sl_entries[0].get("voucher_no")
-	if not voucher_type or not voucher_no:
-		return
-	sle_names = frappe.get_all(
-		"YRP Stock Ledger Entry",
-		filters={
-			"voucher_type": voucher_type,
-			"voucher_no": voucher_no,
-			"is_cancelled": 0,
-		},
-		pluck="name",
-	)
-	if not sle_names:
-		return
-	blocking_condition = """
-		(
-			adjustment.status NOT IN ('Completed', 'Reversed')
-			OR (
-				adjustment.status = 'Completed'
-				AND COALESCE(adjustment.reversal_of, '') = ''
-			)
-		)
-	"""
-	active = frappe.db.sql(
-		"""
-		SELECT DISTINCT adjustment.name, adjustment.status, adjustment.reversal_of
-		FROM `tabYRP Stock Valuation Adjustment` adjustment
-		INNER JOIN `tabYRP Stock Valuation Adjustment Source` source
-			ON source.parent = adjustment.name
-		WHERE adjustment.docstatus = 1
-		  AND {blocking_condition}
-		  AND (source.target_sle IN %(sle_names)s OR source.source_sle IN %(sle_names)s)
-		ORDER BY adjustment.creation, adjustment.name
-		LIMIT 1
-		FOR UPDATE
-		""".format(blocking_condition=blocking_condition),
-		{"sle_names": tuple(sle_names)},
-		as_dict=True,
-	)
-	if not active:
-		active = frappe.db.sql(
-			"""
-			SELECT DISTINCT adjustment.name, adjustment.status, adjustment.reversal_of
-			FROM `tabYRP Stock Valuation Adjustment` adjustment
-			INNER JOIN `tabYRP Stock Valuation Propagation Entry` propagation
-				ON propagation.adjustment = adjustment.name
-			WHERE adjustment.docstatus = 1
-			  AND {blocking_condition}
-			  AND (propagation.target_sle IN %(sle_names)s OR propagation.source_sle IN %(sle_names)s)
-			ORDER BY adjustment.creation, adjustment.name
-			LIMIT 1
-			FOR UPDATE
-			""".format(blocking_condition=blocking_condition),
-			{"sle_names": tuple(sle_names)},
+def _snapshot_bucket_outgoings_for_cancel(min_dt_by_bucket, exclude_sles):
+	"""Snapshot active outgoing stock_value_difference from each bucket's cancelled posting_datetime onward."""
+	if not min_dt_by_bucket:
+		return {}
+	val_dims = tuple(get_valuation_dimensions())
+	excluded = set(exclude_sles or ())
+	outgoings = {}
+	items = list(min_dt_by_bucket.items())
+	chunk_size = 50
+	for start in range(0, len(items), chunk_size):
+		chunk = items[start : start + chunk_size]
+		clauses = []
+		params = []
+		for (item, wh, dim_vals), min_dt in chunk:
+			parts = ["o.item = %s", "o.warehouse = %s"]
+			params.extend([item, wh])
+			if min_dt is not None:
+				parts.append("o.posting_datetime >= %s")
+				params.append(min_dt)
+			for d, v in zip(val_dims, dim_vals):
+				if not v:
+					parts.append(f"COALESCE(o.`{d}`, '') = ''")
+				else:
+					parts.append(f"o.`{d}` = %s")
+					params.append(v)
+			clauses.append("(" + " AND ".join(parts) + ")")
+		rows = frappe.db.sql(
+			f"""
+			SELECT o.name, o.stock_value_difference
+			FROM `tabYRP Stock Ledger Entry` o
+			WHERE o.is_cancelled = 0
+			  AND o.qty < 0
+			  AND ({" OR ".join(clauses)})
+			LOCK IN SHARE MODE
+			""",
+			tuple(params),
 			as_dict=True,
 		)
-	if active:
-		adjustment = active[0]
-		if adjustment.status == "Completed" and not adjustment.reversal_of:
-			frappe.throw(
-				_(
-					"{0} {1} is part of completed Stock Valuation Adjustment {2}. "
-					"Reverse that valuation and wait for the signed reversal to complete before cancelling this voucher."
-				).format(voucher_type, voucher_no, adjustment.name),
-				title=_("Completed Valuation Lineage"),
-			)
-		frappe.throw(
-			_(
-				"{0} {1} is part of unfinished Stock Valuation Adjustment {2}. "
-				"Wait for its valuation or reversal to complete before cancelling this voucher."
-			).format(voucher_type, voucher_no, adjustment.name),
-			title=_("Valuation Update In Progress"),
-		)
+		for r in rows:
+			if r.name not in excluded:
+				outgoings[r.name] = flt(r.stock_value_difference)
+	return outgoings
+
+
+def _min_cancel_dt_by_bucket(cancelled_sle_rows):
+	val_dims = tuple(get_valuation_dimensions())
+	min_dt = {}
+	for r in cancelled_sle_rows or []:
+		if not r.get("item") or not r.get("warehouse"):
+			continue
+		key = (r["item"], r["warehouse"], tuple(r.get(d) or "" for d in val_dims))
+		dt = r.get("posting_datetime")
+		if key not in min_dt or (dt is not None and (min_dt[key] is None or dt < min_dt[key])):
+			min_dt[key] = dt
+	return min_dt
 
 
 def _deactivate_production_links_for_cancel(sle_names):
 	"""Retain production lineage audit but stop traversal through cancelled SLEs."""
 	if not sle_names or not frappe.db.exists("DocType", "YRP Stock Valuation Production Link"):
 		return
-	links = frappe.db.sql(
-		"""
-		SELECT name
-		FROM `tabYRP Stock Valuation Production Link`
-		WHERE active=1
-		  AND (consumption_sle IN %(sle_names)s OR output_receipt_sle IN %(sle_names)s)
-		ORDER BY name
-		FOR UPDATE
-		""",
-		{"sle_names": tuple(sle_names)},
-		pluck=True,
-	)
-	for link_name in links:
-		frappe.db.set_value(
-			"YRP Stock Valuation Production Link",
-			link_name,
-			"active",
-			0,
-			update_modified=False,
+	names = sorted(set(sle_names))
+	link_names = set()
+	for start in range(0, len(names), 250):
+		chunk = tuple(names[start : start + 250])
+		link_names.update(
+			frappe.db.sql(
+				"""
+				SELECT name
+				FROM `tabYRP Stock Valuation Production Link`
+				WHERE active=1 AND consumption_sle IN %(sle_names)s
+				ORDER BY name
+				FOR UPDATE
+				""",
+				{"sle_names": chunk},
+				pluck=True,
+			)
 		)
+		link_names.update(
+			frappe.db.sql(
+				"""
+				SELECT name
+				FROM `tabYRP Stock Valuation Production Link`
+				WHERE active=1 AND output_receipt_sle IN %(sle_names)s
+				ORDER BY name
+				FOR UPDATE
+				""",
+				{"sle_names": chunk},
+				pluck=True,
+			)
+		)
+	if link_names:
+		sorted_links = sorted(link_names)
+		for start in range(0, len(sorted_links), 250):
+			chunk = tuple(sorted_links[start : start + 250])
+			frappe.db.sql(
+				"""
+				UPDATE `tabYRP Stock Valuation Production Link`
+				SET active = 0
+				WHERE name IN %(names)s
+				""",
+				{"names": chunk},
+			)
 
 
 def lock_valuation_bucket(bucket):
@@ -331,7 +330,7 @@ def _is_effective_sl_entry(row):
 
 
 def _lock_voucher_sles_for_cancel(sl_entries, dimension_fields):
-	"""Freeze the voucher's ledger nodes before checking valuation ownership."""
+	"""Freeze the voucher's ledger nodes before cancelling and planning valuation correction."""
 	if not sl_entries:
 		return []
 	voucher_type = sl_entries[0].get("voucher_type")
@@ -345,7 +344,7 @@ def _lock_voucher_sles_for_cancel(sl_entries, dimension_fields):
 			"voucher_no": voucher_no,
 			"is_cancelled": 0,
 		},
-		fields=["name", "item", "warehouse", *dimension_fields],
+		fields=["name", "item", "warehouse", "posting_date", "posting_datetime", "qty", *dimension_fields],
 	)
 	_lock_entry_buckets(rows, dimension_fields)
 	for name in sorted(row.name for row in rows):
@@ -353,7 +352,7 @@ def _lock_voucher_sles_for_cancel(sl_entries, dimension_fields):
 			"SELECT name FROM `tabYRP Stock Ledger Entry` WHERE name=%s FOR UPDATE",
 			(name,),
 		)
-	return sorted(row.name for row in rows)
+	return sorted(rows, key=lambda r: r.name)
 
 
 def _should_queue_repost(args):
@@ -637,12 +636,28 @@ def make_sl_entries(
 		validate_voucher_stock(effective_entries, allow_negative_stock)
 
 	# When cancelling, first mark all existing SLEs for this voucher as cancelled
+	cancelled_sle_rows = []
+	cancel_min_dt_by_bucket = {}
+	pre_cancel_outgoings = {}
+	cancel_touches_sva = False
 	if cancel:
-		# The ownership query must be protected by the same SLE locks acquired by
-		# adjustment creation. A new SVA can no longer commit between a clean guard
-		# result and cancellation of its target receipt.
-		cancelled_sles = _lock_voucher_sles_for_cancel(sl_entries, dim_fields)
-		_validate_no_active_valuation_for_cancel(sl_entries)
+		# Lock the voucher's SLEs and buckets in the same order used by valuation
+		# workers so no SVA commits between snapshotting and cancelling.
+		cancelled_sle_rows = _lock_voucher_sles_for_cancel(sl_entries, dim_fields)
+		cancelled_sles = [row.name for row in cancelled_sle_rows]
+		cancel_min_dt_by_bucket = _min_cancel_dt_by_bucket(cancelled_sle_rows)
+		if cancelled_sles and frappe.db.exists("DocType", "YRP Stock Valuation Adjustment"):
+			from yrp.yrp_stock.doctype.yrp_stock_valuation_adjustment.yrp_stock_valuation_adjustment import (
+				cancel_touches_valuation_adjustment,
+			)
+
+			cancel_touches_sva = cancel_touches_valuation_adjustment(
+				cancelled_sles, cancel_min_dt_by_bucket
+			)
+			if cancel_touches_sva:
+				pre_cancel_outgoings = _snapshot_bucket_outgoings_for_cancel(
+					cancel_min_dt_by_bucket, cancelled_sles
+				)
 		_deactivate_production_links_for_cancel(cancelled_sles)
 		_set_voucher_cancelled(sl_entries[0])
 
@@ -738,13 +753,19 @@ def make_sl_entries(
 		# a valuation bucket carrying an active reservation to the background.
 		queued_repost = (
 			False
-			if force_inline or _valuation_bucket_has_active_reservation(args)
+			if force_inline
+			or (cancel and cancel_touches_sva)
+			or _valuation_bucket_has_active_reservation(args)
 			else _should_queue_repost(args)
 		)
 		if queued_repost:
 			_enqueue_backdated_repost(args)
 		else:
-			repost_current_voucher(args, allow_negative_stock=allow_negative_stock)
+			repost_current_voucher(
+				args,
+				allow_negative_stock=allow_negative_stock,
+				current_read=bool(cancel and cancel_touches_sva),
+			)
 			if not cancel and flt(sle.get("qty")) < 0:
 				# The engine may clamp a within-precision overdraw; downstream legs use the posted qty.
 				document_qty = abs(flt(sle["qty"]))
@@ -793,6 +814,31 @@ def make_sl_entries(
 		from yrp.yrp_stock.doctype.yrp_bin.yrp_bin import update_qty as update_bin_qty
 
 		update_bin_qty(bin_name, args)
+
+	if cancel and cancelled_sle_rows and cancel_touches_sva:
+		from yrp.yrp_stock.doctype.yrp_stock_valuation_adjustment.yrp_stock_valuation_adjustment import (
+			VALUE_TOLERANCE,
+			create_cancel_valuation_adjustments,
+		)
+
+		post_cancel_outgoings = _snapshot_bucket_outgoings_for_cancel(
+			cancel_min_dt_by_bucket, [row.name for row in cancelled_sle_rows]
+		)
+		fifo_deltas = {}
+		for sle_name in sorted(set(pre_cancel_outgoings) | set(post_cancel_outgoings)):
+			delta = flt(
+				-(flt(post_cancel_outgoings.get(sle_name)) - flt(pre_cancel_outgoings.get(sle_name))),
+				6,
+			)
+			if abs(delta) > VALUE_TOLERANCE:
+				fifo_deltas[sle_name] = delta
+
+		create_cancel_valuation_adjustments(
+			voucher_type=sl_entries[0].get("voucher_type"),
+			voucher_no=sl_entries[0].get("voucher_no"),
+			cancelled_sles=cancelled_sle_rows,
+			fifo_deltas=fifo_deltas,
+		)
 
 	if return_details:
 		return {"transfer_rates": transfer_rates, "entries": result_details}
@@ -850,7 +896,7 @@ def _create_sle_document(args):
 # ======================================================================
 # repost_current_voucher — runs the valuation engine for one voucher
 # ======================================================================
-def repost_current_voucher(args, allow_negative_stock=False):
+def repost_current_voucher(args, allow_negative_stock=False, current_read=False):
 	"""Recompute valuation starting from this voucher's posting datetime."""
 	if not (args.get("qty") or args.get("voucher_type") == "YRP Stock Reconciliation"):
 		return
@@ -865,6 +911,7 @@ def repost_current_voucher(args, allow_negative_stock=False):
 		"warehouse": args.get("warehouse"),
 		"posting_date": args.get("posting_date"),
 		"posting_time": args.get("posting_time"),
+		"posting_datetime": args.get("posting_datetime"),
 		"voucher_type": args.get("voucher_type"),
 		"voucher_no": args.get("voucher_no"),
 		"sle_id": args.get("name"),
@@ -878,7 +925,11 @@ def repost_current_voucher(args, allow_negative_stock=False):
 	for fn in get_dimension_fieldnames():
 		engine_args[fn] = args.get(fn)
 
-	UpdateEntriesAfter(engine_args, allow_negative_stock=allow_negative_stock).run()
+	UpdateEntriesAfter(
+		engine_args,
+		allow_negative_stock=allow_negative_stock,
+		current_read=current_read,
+	).run()
 
 
 # ======================================================================
@@ -966,8 +1017,9 @@ class UpdateEntriesAfter:
 	       - qty_after_transaction = per (Fresh) or per (Used) running balance
 	"""
 
-	def __init__(self, args, allow_negative_stock=False):
+	def __init__(self, args, allow_negative_stock=False, current_read=False):
 		self.args = frappe._dict(args)
+		self.current_read = bool(current_read)
 
 		# All configured dimensions — for quantity tracking
 		self.dim_fields = get_dimension_fieldnames()
@@ -1085,6 +1137,16 @@ class UpdateEntriesAfter:
 	# ------------------------------------------------------------------
 	# Load previous state
 	# ------------------------------------------------------------------
+	def _start_posting_datetime(self):
+		"""Return the earliest effective start datetime so truncated legacy posting_datetime SLEs are never skipped."""
+		combined = get_combine_datetime(self.args.posting_date, self.args.posting_time)
+		explicit = self.args.get("posting_datetime")
+		if explicit:
+			explicit_dt = get_datetime(explicit)
+			if explicit_dt < combined:
+				return explicit_dt
+		return combined
+
 	def _init_previous(self):
 		"""Load the starting state before we begin processing SLEs.
 
@@ -1093,14 +1155,19 @@ class UpdateEntriesAfter:
 		     in this valuation bucket
 		  2. The per-dimension qty totals from all SLEs before our start point
 		"""
-		posting_dt = get_combine_datetime(self.args.posting_date, self.args.posting_time)
+		posting_dt = self._start_posting_datetime()
 
-		# Load shared valuation state from the most recent SLE (valuation dims only)
-		previous_sle = get_previous_sle(
-			{**self.args, "posting_datetime": posting_dt},
-			dim_fields=self.valuation_dim_fields,
-			strictly_before=True,
-		)
+		# Load shared valuation state from the most recent SLE (valuation dims only).
+		# Only a cancel touching a valuation adjustment uses locking current reads so
+		# ordinary submits/cancels run the exact same lock-free queries as HEAD.
+		if self.current_read:
+			previous_sle = self._get_previous_sle_current(posting_dt)
+		else:
+			previous_sle = get_previous_sle(
+				{**self.args, "posting_datetime": posting_dt},
+				dim_fields=self.valuation_dim_fields,
+				strictly_before=True,
+			)
 		if previous_sle:
 			self.previous_sle = previous_sle
 			# Parse the FIFO queue from JSON
@@ -1114,6 +1181,37 @@ class UpdateEntriesAfter:
 		# Load per-dimension qty totals
 		self._load_prior_dim_qtys()
 
+	def _get_previous_sle_current(self, posting_dt):
+		conditions = [
+			"item = %s",
+			"warehouse = %s",
+			"is_cancelled = 0",
+			"posting_datetime < %s",
+		]
+		values = [self.args.item, self.args.warehouse, posting_dt]
+		for fn in self.valuation_dim_fields:
+			assert_safe_fieldname(fn)
+			val = self.args.get(fn)
+			if val is not None:
+				conditions.append(f"`{fn}` = %s")
+				values.append(val)
+		if self.args.get("voucher_no"):
+			conditions.append("voucher_no != %s")
+			values.append(self.args.voucher_no)
+		rows = frappe.db.sql(
+			f"""
+			SELECT *
+			FROM `tabYRP Stock Ledger Entry`
+			WHERE {" AND ".join(conditions)}
+			ORDER BY posting_datetime DESC, creation DESC, name DESC
+			LIMIT 1
+			LOCK IN SHARE MODE
+			""",
+			tuple(values),
+			as_dict=True,
+		)
+		return frappe._dict(rows[0]) if rows else None
+
 	def _load_prior_dim_qtys(self):
 		"""Load the latest running qty for each full dimension combination.
 
@@ -1121,7 +1219,7 @@ class UpdateEntriesAfter:
 		truth before a processing window is therefore the latest prior
 		qty_after_transaction, not SUM(qty).
 		"""
-		posting_dt = get_combine_datetime(self.args.posting_date, self.args.posting_time)
+		posting_dt = self._start_posting_datetime()
 		dim_fields = list(self.dim_fields)
 		for fn in dim_fields + list(self.valuation_dim_fields):
 			assert_safe_fieldname(fn)
@@ -1142,6 +1240,7 @@ class UpdateEntriesAfter:
 		dim_select = ", ".join(f"`{fn}`" for fn in dim_fields)
 		partition_by = ", ".join(f"`{fn}`" for fn in dim_fields) or "item, warehouse"
 		select_prefix = f"{dim_select}, " if dim_select else ""
+		lock_clause = "\n\t\t\tLOCK IN SHARE MODE" if self.current_read else ""
 		rows = frappe.db.sql(
 			f"""
 			SELECT {select_prefix}qty_after_transaction
@@ -1155,7 +1254,7 @@ class UpdateEntriesAfter:
 				FROM `tabYRP Stock Ledger Entry`
 				WHERE {" AND ".join(conditions)}
 			) latest
-			WHERE rn = 1
+			WHERE rn = 1{lock_clause}
 			""",
 			values,
 			as_dict=True,
@@ -1189,10 +1288,12 @@ class UpdateEntriesAfter:
 			if val is not None:
 				query = query.where(sle[fn] == val)
 
-		posting_dt = get_combine_datetime(self.args.posting_date, self.args.posting_time)
+		posting_dt = self._start_posting_datetime()
 		query = query.where(sle.posting_datetime >= posting_dt)
 		query = query.orderby(sle.posting_datetime).orderby(sle.creation)
 		query = query.orderby(sle.name)
+		if self.current_read:
+			query = query.for_update()
 
 		return [frappe._dict(r) for r in query.run(as_dict=True)]
 

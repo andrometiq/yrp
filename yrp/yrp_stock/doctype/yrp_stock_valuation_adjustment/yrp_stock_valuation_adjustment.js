@@ -10,7 +10,11 @@ frappe.ui.form.on("YRP Stock Valuation Adjustment", {
 			clear_standard_actions();
 			setTimeout(clear_standard_actions, 0);
 		}
-		if (!["Calculation Failed", "Apply Failed"].includes(frm.doc.status)) {
+		const retryable = ["Calculation Failed", "Apply Failed", "Queued", "Applying"];
+		if (!retryable.includes(frm.doc.status)) {
+			return;
+		}
+		if (!frappe.user.has_role("System Manager")) {
 			return;
 		}
 		frm.add_custom_button(__("Retry Valuation"), () => {
