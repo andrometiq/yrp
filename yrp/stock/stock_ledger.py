@@ -972,9 +972,15 @@ def get_previous_sle(args, dim_fields=None, strictly_before=False):
 		else:
 			query = query.where(sle.posting_datetime <= args["posting_datetime"])
 
-	# Exclude the current voucher (so it doesn't find itself as "previous")
-	if args.get("voucher_no"):
+	# Exclude the current voucher for inclusive lookups; for strictly_before
+	# lookups, posting_datetime < posting_dt already excludes same-timestamp
+	# rows of this voucher while keeping earlier-timestamp rows in the
+	# valuation state (matching _load_prior_dim_qtys). Exclude sle_id if
+	# provided to prevent self-match on legacy truncated timestamps.
+	if not strictly_before and args.get("voucher_no"):
 		query = query.where(sle.voucher_no != args["voucher_no"])
+	elif strictly_before and args.get("sle_id"):
+		query = query.where(sle.name != args["sle_id"])
 
 	# Get the most recent one
 	query = query.orderby(sle.posting_datetime, order=frappe.qb.desc)
@@ -1195,9 +1201,9 @@ class UpdateEntriesAfter:
 			if val is not None:
 				conditions.append(f"`{fn}` = %s")
 				values.append(val)
-		if self.args.get("voucher_no"):
-			conditions.append("voucher_no != %s")
-			values.append(self.args.voucher_no)
+		if self.args.get("sle_id"):
+			conditions.append("name != %s")
+			values.append(self.args.sle_id)
 		rows = frappe.db.sql(
 			f"""
 			SELECT *
