@@ -1,0 +1,176 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "item_variant",
+  "quantity",
+  "uom",
+  "goods_received_note_item",
+  "received_item_variant",
+  "work_order_deliverable",
+  "received_type",
+  "valuation_rate",
+  "set_combination",
+  "stock_qty",
+  "stock_uom",
+  "conversion_factor",
+  "stock_dimensions",
+  "material_value",
+  "consumption_sle",
+  "output_receipt_sle"
+ ],
+ "fields": [
+  {
+   "fieldname": "item_variant",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Consumed Item Variant",
+   "options": "Item",
+   "reqd": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "quantity",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Quantity",
+   "reqd": 1,
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "fieldname": "uom",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "UOM",
+   "options": "UOM",
+   "reqd": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "goods_received_note_item",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Goods Received Note Item",
+   "no_copy": 1,
+   "read_only": 1,
+   "print_hide": 1
+  },
+  {
+   "fieldname": "received_item_variant",
+   "fieldtype": "Link",
+   "hidden": 1,
+   "label": "Received Item Variant",
+   "no_copy": 1,
+   "options": "Item",
+   "read_only": 1,
+   "print_hide": 1
+  },
+  {
+   "fieldname": "work_order_deliverable",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Work Order Deliverable",
+   "no_copy": 1,
+   "read_only": 1,
+   "print_hide": 1
+  },
+  {
+   "fieldname": "received_type",
+   "fieldtype": "Link",
+   "label": "Received Type",
+   "options": "YRP Received Type",
+   "read_only": 1
+  },
+  {
+   "fieldname": "valuation_rate",
+   "fieldtype": "Currency",
+   "label": "Actual Valuation Rate",
+   "precision": "6",
+   "read_only": 1
+  },
+  {
+   "fieldname": "set_combination",
+   "fieldtype": "JSON",
+   "label": "Set Combination",
+   "read_only": 1,
+   "print_hide": 1
+  },
+  {
+   "fieldname": "stock_qty",
+   "fieldtype": "Float",
+   "hidden": 1,
+   "label": "Stock Qty",
+   "read_only": 1,
+   "precision": "6",
+   "print_hide": 1
+  },
+  {
+   "fieldname": "stock_uom",
+   "fieldtype": "Link",
+   "hidden": 1,
+   "label": "Stock UOM",
+   "options": "UOM",
+   "read_only": 1,
+   "print_hide": 1
+  },
+  {
+   "fieldname": "conversion_factor",
+   "fieldtype": "Float",
+   "hidden": 1,
+   "label": "Conversion Factor",
+   "read_only": 1,
+   "default": "1",
+   "print_hide": 1
+  },
+  {
+   "default": "{}",
+   "fieldname": "stock_dimensions",
+   "fieldtype": "JSON",
+   "hidden": 1,
+   "label": "Stock Dimensions",
+   "read_only": 1,
+   "print_hide": 1
+  },
+  {
+   "fieldname": "material_value",
+   "fieldtype": "Currency",
+   "label": "Material Value",
+   "read_only": 1,
+   "precision": "6",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "consumption_sle",
+   "fieldtype": "Link",
+   "hidden": 1,
+   "label": "Consumption Stock Ledger Entry",
+   "options": "YRP Stock Ledger Entry",
+   "read_only": 1,
+   "print_hide": 1
+  },
+  {
+   "fieldname": "output_receipt_sle",
+   "fieldtype": "Link",
+   "hidden": 1,
+   "label": "Output Receipt Stock Ledger Entry",
+   "options": "YRP Stock Ledger Entry",
+   "read_only": 1,
+   "print_hide": 1
+  }
+ ],
+ "grid_page_length": 50,
+ "istable": 1,
+ "links": [],
+ "module": "YRP",
+ "name": "YRP GRN Deliverable",
+ "naming_rule": "Random",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "modified": "2026-12-27 10:00:00.000000"
+}
