@@ -54,10 +54,10 @@ class TestNamespaceContract(unittest.TestCase):
 
 		# 17 duplicate masters/transactions were intentionally retired in favour
 		# of ERPNext's canonical DocTypes during ERP commonization.
-		self.assertEqual(len(records), 122)
+		self.assertEqual(len(records), 123)
 		self.assertEqual(
 			len({(record_type, new_name) for record_type, _old_name, new_name in records}),
-			122,
+			123,
 		)
 
 	def test_owned_rename_uses_frappe_v16_arguments(self):
@@ -101,7 +101,7 @@ class TestNamespaceContract(unittest.TestCase):
 					self.assertEqual(path.parent.name, slug)
 					self.assertEqual(path.name, f"{slug}.json")
 
-		self.assertEqual(counts, {"DocType": 115, "Report": 7})
+		self.assertEqual(counts, {"DocType": 116, "Report": 7})
 
 	def test_redundant_yrp_prefix_is_removed_from_every_owned_doctype(self):
 		doctypes = {name for _path, _data, name in _owned_metadata("DocType")}

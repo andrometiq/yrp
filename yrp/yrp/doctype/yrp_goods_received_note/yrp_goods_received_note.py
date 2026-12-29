@@ -1526,12 +1526,10 @@ def _throw_purchase_invoice_link_error(grn_name, purchase_invoice):
 
 
 def has_mapped_grn_deliverables(grn):
-	"""Return whether an installed custom app supplied the base valuation contract.
+	"""Return whether a custom app filled the consumed materials for every output.
 
-	The custom app owns the ``grn_deliverables`` field and its child DocType.
-	Base YRP deliberately activates only when that child schema provides the
-	explicit ``goods_received_note_item`` mapping. This keeps older custom GRN
-	deliverable tables working on their legacy path until they adopt the contract.
+	YRP owns the ``grn_deliverables`` table but never fills it. The mapped path
+	runs only when a custom app linked every row to its ``goods_received_note_item``.
 	"""
 	field = grn.meta.get_field("grn_deliverables")
 	rows = grn.get("grn_deliverables") or []

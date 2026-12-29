@@ -223,6 +223,7 @@ stock_dimension_json_fields = {
 	"YRP Work Order Correction": ["deliverable_details", "receivable_details"],
 	"YRP Delivery Challan": ["item_details", "correction_item_details"],
 	"YRP Goods Received Note": ["item_details", "correction_item_details"],
+	"YRP GRN Deliverable": ["stock_dimensions"],
 	"YRP Stock Entry": ["item_details"],
 	"YRP Stock Update": ["item_details"],
 	"YRP Stock Reconciliation": ["item_details"],
