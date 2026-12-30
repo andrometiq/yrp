@@ -6,6 +6,7 @@ app_email = "mohammedanasman123@gmail.com"
 app_license = "mit"
 
 yrp_web_reports = ["yrp.yrp_stock.web_reports.get_reports"]
+valuation_cancel_adjustments = ["yrp.stock.work_order_close_stock_entries.handle_work_order_close_cancel"]
 
 fixtures = [
 	{"dt": "Role", "prefix": "00", "filters": [["name", "in", [

@@ -9,6 +9,11 @@ from frappe.utils import flt, get_datetime
 from yrp.stock.job_worker_variant import get_job_worker_stock_variant
 from yrp.stock.shortage import StockShortageReport, get_stock_qty_precision, get_stock_shortage
 from yrp.stock.utils import get_combine_datetime
+from yrp.stock.work_order_consumption import (
+	apply_work_order_stock_update,
+	get_consumption_plan,
+	get_locked_deliverables,
+)
 from yrp.yrp.doctype.yrp_delivery_challan.yrp_delivery_challan import (
 	_apply_dimension_values_to_rows,
 	_copy_header_dimensions_to_items,
@@ -201,6 +206,7 @@ class YRPGoodsReceivedNote(Document):
 		self.make_stock_ledger_entries()
 		self.set_current_valuation_fields()
 		self.update_rework_delivery_challan_items()
+		self.update_work_order_stock_update()
 
 	def set_current_valuation_fields(self):
 		"""Initialize the mutable/current view while preserving submitted rate."""
@@ -256,6 +262,7 @@ class YRPGoodsReceivedNote(Document):
 			self.db_set("ste_transferred", 0)
 			self.db_set("ste_transferred_percent", 0)
 			self.db_set("transfer_complete", 0)
+		self.update_work_order_stock_update(cancel=True)
 
 	def set_missing_values(self):
 		from yrp.stock.utils import apply_posting_datetime
@@ -501,18 +508,17 @@ class YRPGoodsReceivedNote(Document):
 		stock_qty. PO receipts always resolve the source PO item's net rate so its
 		discount percentage reduces stock value. For amended WO GRNs, copied child
 		rows may already include old freight in row.rate, so the source rate is
-		resolved again first.
+		resolved again first. Mapped receipts already have a freight-free rate.
 		"""
+		from_source = self.against == "Purchase Order" or (
+			self.amended_from and not has_mapped_grn_deliverables(self)
+		)
 		for row in self.items:
 			stock_qty = flt(row.stock_qty) or (flt(row.quantity) * flt(row.conversion_factor or 1))
 			if stock_qty <= 0:
 				continue
 
-			base_rate = (
-				self._get_source_base_rate(row)
-				if self.against == "Purchase Order" or self.amended_from
-				else None
-			)
+			base_rate = self._get_source_base_rate(row) if from_source else None
 			if base_rate is None:
 				base_rate = flt(row.rate)
 
@@ -863,6 +869,18 @@ class YRPGoodsReceivedNote(Document):
 				flt(received),
 				update_modified=False,
 			)
+
+	def update_work_order_stock_update(self, cancel=False):
+		"""Count the mapped GRN Deliverables as consumed on their Work Order rows."""
+		if self.against != "YRP Work Order" or not has_mapped_grn_deliverables(self):
+			return
+		deliverables = get_locked_deliverables(self.against_id)
+		apply_work_order_stock_update(
+			self.against_id,
+			get_consumption_plan(self.grn_deliverables, deliverables, cancel=cancel),
+			cancel=cancel,
+			work_order_doc=frappe._dict(deliverables=deliverables),
+		)
 
 	def update_work_order_receivables(self, cancel=False):
 		# Note: pending_quantity may go negative when an excess receipt is allowed
@@ -1925,9 +1943,11 @@ def _persist_grn_deliverable_value(
 
 
 def get_work_order_grn_rate(wo, delivery_challan, row):
-	process_rate = get_work_order_process_rate(wo, row)
-	material_rate = get_delivery_challan_material_rate(delivery_challan, row)
-	return flt(material_rate) + flt(process_rate)
+	"""Only rework takes a material rate from the DC; other receipts use YRP GRN Deliverable."""
+	rate = flt(get_work_order_process_rate(wo, row))
+	if wo.get("is_rework"):
+		rate += flt(get_delivery_challan_material_rate(delivery_challan, row))
+	return rate
 
 
 def get_work_order_process_rate(wo, row):

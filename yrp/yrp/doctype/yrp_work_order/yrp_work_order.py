@@ -1,7 +1,7 @@
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, flt, getdate, nowdate, nowtime
+from frappe.utils import cint, flt, getdate, nowdate
 
 from yrp import attribute_links as attribute_db
 from yrp.attribute_links import value as _attribute_value
@@ -571,6 +571,33 @@ class YRPWorkOrder(Document):
 
 		self.status = status
 
+	def set_close_options(self, options):
+		"""Take app-specific close options before the close starts."""
+
+	def get_close_ledger_options(self, options):
+		"""Extra options for the close write-off in `make_close_stock_entries`."""
+		return {}
+
+	def is_stock_kept_on_close(self):
+		return False
+
+	def set_close_details(self, open_status, close_reason=None, close_other_reason=None, close_remarks=None):
+		_apply_close_details(self, open_status, close_reason, close_other_reason, close_remarks)
+
+	def clear_close_details(self):
+		for fieldname in ("closed_by", "close_reason", "close_other_reason", "close_remarks"):
+			if self.meta.get_field(fieldname):
+				self.set(fieldname, None)
+
+	def make_close_stock_entries(self, entries, **options):
+		from yrp.stock.stock_ledger import make_sl_entries
+
+		return make_sl_entries(entries, **options)
+
+	def filter_close_consumption(self, rows, warehouse):
+		"""Material Issue ledger rows whose value the close adds to the outputs."""
+		return rows
+
 	def sync_vue_item_details(self):
 		if self.docstatus != 0:
 			return
@@ -695,74 +722,14 @@ def get_variant_attributes(item_variant):
 
 @frappe.whitelist()
 def update_stock(work_order, close_reason=None, close_other_reason=None, close_remarks=None):
-	from yrp.stock.stock_ledger import make_sl_entries
-	from yrp.stock.utils import close_voucher_reservations, get_stock_balance
-	from yrp.yrp.doctype.yrp_delivery_challan.yrp_delivery_challan import _get_warehouse_for_supplier
+	from yrp.stock.work_order_close import close_work_order
 
-	doc = frappe.get_doc("YRP Work Order", work_order)
-	if doc.docstatus != 1:
-		frappe.throw(_("Only submitted Work Orders can be closed."))
-	if doc.open_status == "Close":
-		return "Close"
-
-	if not _is_wo_close_manager(throw_if_missing=True):
-		if doc.open_status == "Close Request":
-			approver_role = _get_wo_close_approver_role()
-			frappe.throw(_("Only users with role {0} can approve close requests.").format(approver_role))
-		_apply_close_details(doc, "Close Request", close_reason, close_other_reason, close_remarks)
-		doc.save(ignore_permissions=True)
-		frappe.msgprint(_("Close Request has been submitted for approval."), alert=True)
-		return "Close Request"
-
-	_validate_wo_close(doc)
-
-	warehouse = _get_warehouse_for_supplier(doc.supplier)
-	if not warehouse:
-		frappe.throw(_("No active Warehouse found for supplier {0}.").format(doc.supplier))
-
-	entries = []
-	for row in doc.get("deliverables") or []:
-		delivered_qty = flt(row.qty) - flt(row.pending_quantity)
-		reduce_qty = delivered_qty - flt(row.stock_update)
-		if reduce_qty <= 0:
-			continue
-		dim_values = _stock_dimension_values(doc, row)
-		balance, valuation_rate = get_stock_balance(
-			row.item_variant,
-			warehouse,
-			with_valuation_rate=True,
-			**dim_values,
-		)
-		reduce_qty = min(reduce_qty, flt(balance))
-		if reduce_qty <= 0:
-			continue
-		entries.append(
-			{
-				"item": row.item_variant,
-				"warehouse": warehouse,
-				"uom": row.uom,
-				"voucher_type": doc.doctype,
-				"voucher_no": doc.name,
-				"voucher_detail_no": row.name,
-				"posting_date": nowdate(),
-				"posting_time": nowtime(),
-				"qty": -reduce_qty,
-				"rate": 0,
-				"outgoing_rate": flt(row.valuation_rate or row.rate or valuation_rate),
-				"is_cancelled": 0,
-				**dim_values,
-			}
-		)
-		row.stock_update = flt(row.stock_update) + reduce_qty
-
-	make_sl_entries(entries)
-	_apply_close_details(doc, "Close", close_reason, close_other_reason, close_remarks)
-	doc.closed_by = frappe.session.user
-	doc.is_delivered = 1
-	doc.total_quantity = 0
-	doc.save(ignore_permissions=True)
-	close_voucher_reservations("YRP Work Order", doc.name)
-	return "Close"
+	return close_work_order(
+		work_order,
+		close_reason=close_reason,
+		close_other_reason=close_other_reason,
+		close_remarks=close_remarks,
+	)["status"]
 
 
 @frappe.whitelist()

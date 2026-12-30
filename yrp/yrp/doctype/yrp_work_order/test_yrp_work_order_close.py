@@ -62,7 +62,7 @@ class TestWorkOrderClose(FrappeTestCase):
 		frappe.get_attr("yrp.yrp.doctype.yrp_debit.yrp_debit.approve_debit")(debit.name)
 		status = frappe.get_attr("yrp.yrp.doctype.yrp_work_order.yrp_work_order.update_stock")(
 			wo.name,
-			close_reason="Completed after final receipt",
+			close_reason="NA",
 			close_remarks="Closed from regression test",
 		)
 
